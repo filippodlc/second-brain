@@ -39,6 +39,9 @@ export interface ConceptContentInput {
   promptVersion?: string;
   changeNote?: string;
   sources: readonly ConceptSourceInput[];
+  /** Embedding di titolo, descrizione e corpo, per la ricerca vettoriale sui concept. */
+  embedding?: number[];
+  embeddingModel?: string;
 }
 
 export interface CreateConceptInput extends ConceptContentInput {
@@ -82,6 +85,8 @@ async function insertVersion(
     generatedBy: input.generatedBy,
     promptVersion: input.promptVersion,
     changeNote: input.changeNote,
+    embedding: input.embedding ?? null,
+    embeddingModel: input.embedding ? (input.embeddingModel ?? null) : null,
   });
 
   const docIds = input.sources.flatMap((s) => (s.kind === "note" ? [] : [s.documentId]));

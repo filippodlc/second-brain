@@ -5,6 +5,7 @@ export const QUEUES = {
   refreshPermissions: "permissions.refresh",
   indexDocument: "document.index",
   summarizeFolder: "folder.summarize",
+  verifyConcept: "concept.verify",
 } as const;
 
 export const indexDocumentSchema = z.object({
@@ -21,11 +22,19 @@ export const summarizeFolderSchema = z.object({
 });
 export type SummarizeFolderJob = z.infer<typeof summarizeFolderSchema>;
 
+export const verifyConceptSchema = z.object({
+  orgId: z.uuid(),
+  conceptId: z.uuid(),
+});
+export type VerifyConceptJob = z.infer<typeof verifyConceptSchema>;
+
 /** Accodamento dei job, separato da pg-boss per poterlo sostituire nei test. */
 export interface JobQueue {
   indexDocument(job: IndexDocumentJob): Promise<void>;
   /** Con debounce: più richieste ravvicinate per la stessa cartella producono una sola rigenerazione. */
   summarizeFolder(job: SummarizeFolderJob): Promise<void>;
+  /** Fact checking della versione corrente di un concept. */
+  verifyConcept(job: VerifyConceptJob): Promise<void>;
 }
 
 export const folderKey = (job: SummarizeFolderJob) => `${job.orgId}:${job.spaceId}:${job.folderId ?? "root"}`;

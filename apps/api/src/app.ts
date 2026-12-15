@@ -2,8 +2,14 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
+import { z } from "zod";
+import { ask, hybridSearch } from "@sb/answering";
+import type { ModelGateway } from "@sb/models";
 import {
   checkPermission,
+  listClaimChecks,
+  listReviewQueue,
+  reviewClaim,
   findDocumentByName,
   getConceptForUser,
   getDocumentForUser,
@@ -49,7 +55,21 @@ export interface AppDeps {
   queue?: Pick<JobQueue, "indexDocument">;
   /** Dimensione massima di un file caricato, in byte. */
   maxUploadBytes?: number;
+  /** Necessario per ricerca e risposte; senza, quegli endpoint rispondono 503. */
+  gateway?: ModelGateway;
+  /** Soglia del modello decisionale per mandare una domanda al modello capace (default 0,5). */
+  synthesisThreshold?: number;
 }
+
+const askSchema = z.object({
+  question: z.string().trim().min(3).max(2000),
+  spaceIds: z.array(z.uuid()).max(50).optional(),
+});
+
+const reviewSchema = z.object({
+  decision: z.enum(["approve", "reject"]),
+  note: z.string().max(2000).optional(),
+});
 
 /** Nomi di file ammessi: niente percorsi, niente caratteri di controllo. */
 const FILE_NAME_RE = /^[^\\/\u0000-\u001f]{1,255}$/;
@@ -192,6 +212,109 @@ export function createApp(deps: AppDeps) {
     // un concept non visibile e uno inesistente danno la stessa risposta
     if (!concept) throw new HTTPException(404, { message: "non trovato" });
     return c.json({ concept });
+  });
+
+  const gatewayOr503 = () => {
+    if (!deps.gateway) throw new HTTPException(503, { message: "modelli non configurati" });
+    return deps.gateway;
+  };
+
+  /**
+   * Ricerca ibrida (full-text e vettoriale) su passaggi e concept, filtrata per permessi:
+   * q, spaceId (ripetibile), limit (1-20), verified=1 per i soli concept verificati.
+   */
+  v1.get("/search", async (c) => {
+    const { orgId, userId } = c.get("principal");
+    const q = (c.req.query("q") ?? "").trim();
+    if (q.length < 2 || q.length > 500) throw new HTTPException(400, { message: "q deve avere da 2 a 500 caratteri" });
+    const spaceIds = c.req.queries("spaceId");
+    if (spaceIds?.some((id) => !UUID_RE.test(id))) throw new HTTPException(400, { message: "spaceId non valido" });
+    const limit = Math.min(20, Math.max(1, Number(c.req.query("limit") ?? 8) || 8));
+    const out = await hybridSearch(
+      { db, gateway: gatewayOr503() },
+      { orgId, userId, query: q, spaceIds, limit, verifiedOnly: c.req.query("verified") === "1" },
+    );
+    return c.json({
+      vector: out.vector,
+      passages: out.passages.map((p) => ({ ...p.hit, score: p.score, ranks: p.ranks, path: p.path })),
+      concepts: out.concepts.map((r) => ({
+        id: r.hit.conceptId,
+        path: r.hit.path,
+        type: r.hit.type,
+        title: r.hit.title,
+        description: r.hit.description,
+        status: r.hit.status,
+        verified: r.hit.verified,
+        score: r.score,
+        ranks: r.ranks,
+        treePath: r.path,
+      })),
+    });
+  });
+
+  /** Domanda in linguaggio naturale: risposta con citazioni ai passaggi dei documenti che l'utente può leggere. */
+  v1.post("/ask", async (c) => {
+    const { orgId, userId } = c.get("principal");
+    const body = askSchema.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) throw new HTTPException(400, { message: "atteso { question, spaceIds? }" });
+    const out = await ask(
+      { db, gateway: gatewayOr503(), synthesisThreshold: deps.synthesisThreshold },
+      { orgId, userId, question: body.data.question, spaceIds: body.data.spaceIds },
+    );
+    return c.json({
+      found: out.found,
+      answer: out.answer,
+      citations: out.citations,
+      uncitedSentences: out.uncitedSentences,
+      routing: { tier: out.routing.tier, by: out.routing.by, reason: out.routing.reason },
+      concepts: out.search.concepts.map((r) => ({ id: r.hit.conceptId, title: r.hit.title, path: r.hit.path, verified: r.hit.verified })),
+    });
+  });
+
+  /** Esiti del fact checking della versione corrente di un concept visibile. */
+  v1.get("/concepts/:id/checks", async (c) => {
+    const { orgId, userId } = c.get("principal");
+    const id = c.req.param("id");
+    if (!UUID_RE.test(id)) throw new HTTPException(404, { message: "non trovato" });
+    const checks = await withOrg(db, orgId, async (tx) => {
+      if (!(await getConceptForUser(tx, userId, id))) return null;
+      return listClaimChecks(tx, id);
+    });
+    if (!checks) throw new HTTPException(404, { message: "non trovato" });
+    return c.json({
+      checks: checks.map((ch) => ({
+        id: ch.id,
+        claimIndex: ch.claimIndex,
+        claim: ch.claim,
+        sourceKey: ch.sourceKey,
+        outcome: ch.outcome,
+        reason: ch.reason,
+        evidence: ch.evidence,
+        reviewedBy: ch.reviewedBy,
+        reviewedAt: ch.reviewedAt,
+      })),
+    });
+  });
+
+  /** Coda di revisione umana: citazioni in revisione sui concept che l'utente può modificare. */
+  v1.get("/reviews", async (c) => {
+    const { orgId, userId } = c.get("principal");
+    const items = await withOrg(db, orgId, (tx) => listReviewQueue(tx, userId));
+    return c.json({ items });
+  });
+
+  /** Decisione del revisore su una citazione in revisione: approve (human_reviewed) o reject. */
+  v1.post("/reviews/:id", async (c) => {
+    const { orgId, userId } = c.get("principal");
+    const id = c.req.param("id");
+    if (!UUID_RE.test(id)) throw new HTTPException(404, { message: "non trovato" });
+    const body = reviewSchema.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) throw new HTTPException(400, { message: "atteso { decision: approve | reject, note? }" });
+    const res = await withOrg(db, orgId, (tx) => reviewClaim(tx, { userId, claimId: id, ...body.data }));
+    if (res.status === "not_found") throw new HTTPException(404, { message: "non trovato" });
+    if (res.status === "forbidden") throw new HTTPException(403, { message: "serve il permesso write sul concept" });
+    if (res.status === "stale") throw new HTTPException(409, { message: "citazione già decisa o concept cambiato" });
+    return c.json({ outcome: res.outcome, concept: res.summary });
   });
 
   app.route("/v1", v1);

@@ -7,9 +7,11 @@
     "dev": "tsx watch src/main.ts",
     "start": "tsx src/main.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "eval": "tsx src/evals/cli.ts"
   },
   "dependencies": {
+    "@sb/answering": "workspace:*",
     "@sb/db": "workspace:*",
     "@sb/indexing": "workspace:*",
     "@sb/models": "workspace:*",
