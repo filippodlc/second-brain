@@ -10,3 +10,7 @@ export * from "./repo/indexing.ts";
 export * from "./repo/models.ts";
 export * from "./repo/search.ts";
 export * from "./repo/factcheck.ts";
+export * from "./repo/notifications.ts";
+export * from "./repo/chat.ts";
+export * from "./repo/corrections.ts";
+export * from "./repo/lifecycle.ts";

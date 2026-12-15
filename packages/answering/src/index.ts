@@ -9,3 +9,6 @@ export * from "./factcheck/judge.ts";
 export * from "./factcheck/verify.ts";
 export { fakeAnsweringResponder, fakeDecider } from "./fake.ts";
 export { createGateway, orgRoutesFromDb } from "./gateway.ts";
+export * from "./daily/diff.ts";
+export * from "./daily/chat.ts";
+export * from "./daily/correction.ts";

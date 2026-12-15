@@ -6,6 +6,7 @@ export const QUEUES = {
   indexDocument: "document.index",
   summarizeFolder: "folder.summarize",
   verifyConcept: "concept.verify",
+  staleScan: "concepts.stale_scan",
 } as const;
 
 export const indexDocumentSchema = z.object({
@@ -27,6 +28,12 @@ export const verifyConceptSchema = z.object({
   conceptId: z.uuid(),
 });
 export type VerifyConceptJob = z.infer<typeof verifyConceptSchema>;
+
+export const staleScanSchema = z.object({
+  /** Se assente, il job accoda una scansione per ogni organizzazione. */
+  orgId: z.uuid().optional(),
+});
+export type StaleScanJob = z.infer<typeof staleScanSchema>;
 
 /** Accodamento dei job, separato da pg-boss per poterlo sostituire nei test. */
 export interface JobQueue {

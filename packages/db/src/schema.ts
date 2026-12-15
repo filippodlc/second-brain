@@ -71,6 +71,9 @@ export const conceptStatus = pgEnum("concept_status", OKF_STATUSES);
 export const verificationStatus = pgEnum("verification_status", VERIFICATION_STATUSES);
 export const sourceKind = pgEnum("source_kind", ["document", "note"]);
 export const proposalStatus = pgEnum("proposal_status", ["pending", "accepted", "rejected"]);
+export const chatRole = pgEnum("chat_role", ["user", "assistant"]);
+export const correctionSource = pgEnum("correction_source", ["document", "note", "superseded"]);
+export const correctionStatus = pgEnum("correction_status", ["pending", "in_review", "published", "rejected", "superseded"]);
 
 // ---------------------------------------------------------------------------
 // Tenant, utenti, gruppi
@@ -284,6 +287,8 @@ export const concept = pgTable(
     currentVersion: integer("current_version").notNull().default(1),
     /** true se un umano ha modificato il concept: le rigenerazioni propongono differenze invece di sovrascrivere. */
     humanEdited: boolean("human_edited").notNull().default(false),
+    /** Da quando il concept è scaduto (stale_after superato) senza essere stato riconfermato; null se valido. */
+    staleSince: timestamp("stale_since", { withTimezone: true }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -660,6 +665,207 @@ export const claimCheck = pgTable(
   ],
 );
 
+// ---------------------------------------------------------------------------
+// Uso quotidiano: chat, correzioni, notifiche, registro delle modifiche
+// ---------------------------------------------------------------------------
+
+/** Conversazione in chat di un utente: privata, la vede solo chi l'ha aperta. */
+export const conversation = pgTable(
+  "conversation",
+  {
+    id: id(),
+    orgId: orgId(),
+    userId: uuid("user_id").notNull(),
+    title: text("title").notNull(),
+    /** Space a cui limitare la ricerca; vuoto per tutti quelli leggibili. */
+    spaceIds: uuid("space_ids").array().notNull().default(sql`'{}'::uuid[]`),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    unique("conversation_org_id_uq").on(t.orgId, t.id),
+    foreignKey({ columns: [t.orgId, t.userId], foreignColumns: [appUser.orgId, appUser.id] }).onDelete("cascade"),
+    index("conversation_user_idx").on(t.userId, t.updatedAt),
+  ],
+);
+
+/** Messaggio di una conversazione. Le risposte conservano citazioni, concept usati e smistamento. */
+export const chatMessage = pgTable(
+  "chat_message",
+  {
+    id: id(),
+    orgId: orgId(),
+    conversationId: uuid("conversation_id").notNull(),
+    role: chatRole("role").notNull(),
+    content: text("content").notNull(),
+    /** Domanda autonoma usata per la ricerca (riscritta dal contesto della conversazione). */
+    searchQuery: text("search_query"),
+    found: boolean("found"),
+    citations: jsonb("citations").$type<unknown[]>().notNull().default([]),
+    /** Concept proposti come approfondimento, visibili all'utente al momento della risposta. */
+    conceptIds: uuid("concept_ids").array().notNull().default(sql`'{}'::uuid[]`),
+    routing: jsonb("routing").$type<Record<string, unknown>>(),
+    model: text("model"),
+    /** Valutazione dell'utente: up o down, con nota facoltativa. */
+    feedback: text("feedback"),
+    feedbackNote: text("feedback_note"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("chat_message_org_id_uq").on(t.orgId, t.id),
+    foreignKey({ columns: [t.orgId, t.conversationId], foreignColumns: [conversation.orgId, conversation.id] }).onDelete(
+      "cascade",
+    ),
+    check("chat_message_feedback", sql`${t.feedback} is null or ${t.feedback} in ('up', 'down')`),
+    index("chat_message_conversation_idx").on(t.conversationId, t.createdAt),
+  ],
+);
+
+/**
+ * Correzione di un concept proposta dalla chat: nuova versione proposta, fonte della correzione e stato.
+ * Il modello prepara la proposta, una persona con write la conferma; chi ha solo read la manda in revisione.
+ */
+export const conceptCorrection = pgTable(
+  "concept_correction",
+  {
+    id: id(),
+    orgId: orgId(),
+    conceptId: uuid("concept_id").notNull(),
+    /** Versione su cui è calcolata la proposta: alla pubblicazione vale il controllo ottimistico. */
+    baseVersion: integer("base_version").notNull(),
+    proposedBy: uuid("proposed_by").notNull(),
+    /** Messaggio della chat da cui nasce la correzione, se c'è. */
+    messageId: uuid("message_id"),
+    /** Cosa ha scritto l'utente. */
+    comment: text("comment").notNull(),
+    sourceType: correctionSource("source_type").notNull(),
+    /** Documento più recente indicato come fonte (source_type document) o documento superato (superseded). */
+    sourceDocumentId: uuid("source_document_id"),
+    frontmatter: jsonb("frontmatter").$type<OkfFrontmatter>().notNull(),
+    body: text("body").notNull(),
+    /** Fonti della versione proposta, nel formato di ConceptSourceInput. */
+    sources: jsonb("sources").$type<unknown[]>().notNull(),
+    /** Frasi della versione corrente sostenute da documenti ancora validi che la correzione cambia. */
+    conflicts: jsonb("conflicts").$type<Array<{ sentence: string; sourceKeys: string[] }>>().notNull().default([]),
+    status: correctionStatus("status").notNull().default("pending"),
+    generatedBy: text("generated_by").notNull(),
+    publishedVersion: integer("published_version"),
+    decidedBy: uuid("decided_by"),
+    decidedAt: timestamp("decided_at", { withTimezone: true }),
+    decisionNote: text("decision_note"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("concept_correction_org_id_uq").on(t.orgId, t.id),
+    foreignKey({ columns: [t.orgId, t.conceptId], foreignColumns: [concept.orgId, concept.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.proposedBy], foreignColumns: [appUser.orgId, appUser.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.decidedBy], foreignColumns: [appUser.orgId, appUser.id] }),
+    foreignKey({ columns: [t.orgId, t.messageId], foreignColumns: [chatMessage.orgId, chatMessage.id] }).onDelete(
+      "set null (message_id)" as "set null",
+    ),
+    foreignKey({ columns: [t.orgId, t.sourceDocumentId], foreignColumns: [document.orgId, document.id] }).onDelete(
+      "set null (source_document_id)" as "set null",
+    ),
+    index("concept_correction_concept_idx").on(t.conceptId, t.status),
+    index("concept_correction_status_idx").on(t.orgId, t.status),
+  ],
+);
+
+/** Utenti che seguono uno space: ricevono le notifiche delle modifiche. */
+export const spaceFollow = pgTable(
+  "space_follow",
+  {
+    orgId: orgId(),
+    userId: uuid("user_id").notNull(),
+    spaceId: uuid("space_id").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.spaceId] }),
+    foreignKey({ columns: [t.orgId, t.userId], foreignColumns: [appUser.orgId, appUser.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.spaceId], foreignColumns: [space.orgId, space.id] }).onDelete("cascade"),
+    index("space_follow_space_idx").on(t.spaceId),
+  ],
+);
+
+/**
+ * Notifica per un utente. Si crea solo per chi può vedere la risorsa citata, così titolo e testo
+ * non fanno trapelare contenuti riservati. Un trigger avvisa le connessioni in ascolto (pg_notify).
+ */
+export const notification = pgTable(
+  "notification",
+  {
+    id: id(),
+    orgId: orgId(),
+    userId: uuid("user_id").notNull(),
+    kind: text("kind").notNull(),
+    title: text("title").notNull(),
+    body: text("body"),
+    resourceType: text("resource_type"),
+    resourceId: uuid("resource_id"),
+    spaceId: uuid("space_id"),
+    readAt: timestamp("read_at", { withTimezone: true }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.orgId, t.userId], foreignColumns: [appUser.orgId, appUser.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.spaceId], foreignColumns: [space.orgId, space.id] }).onDelete("cascade"),
+    index("notification_user_idx").on(t.userId, t.createdAt),
+  ],
+);
+
+/** Righe del log.md di uno space: ingest, correzioni, verifiche, scadenze. Solo inserimento e lettura. */
+export const changeLog = pgTable(
+  "change_log",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    orgId: orgId(),
+    spaceId: uuid("space_id").notNull(),
+    /** Concept interessato: la riga è visibile solo a chi vede il concept. */
+    conceptId: uuid("concept_id"),
+    conceptPath: text("concept_path"),
+    action: text("action").notNull(),
+    actor: text("actor").notNull(),
+    summary: text("summary").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.orgId, t.spaceId], foreignColumns: [space.orgId, space.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.conceptId], foreignColumns: [concept.orgId, concept.id] }).onDelete(
+      "set null (concept_id)" as "set null",
+    ),
+    index("change_log_space_time_idx").on(t.spaceId, t.createdAt),
+  ],
+);
+
+/**
+ * Caso del set di test sulle risposte nato da una correzione confermata: la stessa domanda deve ricevere
+ * la risposta corretta anche dopo un cambio di modello.
+ */
+export const answerTestCase = pgTable(
+  "answer_test_case",
+  {
+    id: id(),
+    orgId: orgId(),
+    question: text("question").notNull(),
+    /** Fatti che la risposta deve riportare: il testo della correzione. */
+    reference: text("reference").notNull(),
+    conceptId: uuid("concept_id"),
+    correctionId: uuid("correction_id"),
+    createdBy: uuid("created_by"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("answer_test_case_correction_uq").on(t.correctionId),
+    foreignKey({ columns: [t.orgId, t.conceptId], foreignColumns: [concept.orgId, concept.id] }).onDelete(
+      "set null (concept_id)" as "set null",
+    ),
+    foreignKey({ columns: [t.orgId, t.correctionId], foreignColumns: [conceptCorrection.orgId, conceptCorrection.id] }).onDelete(
+      "set null (correction_id)" as "set null",
+    ),
+  ],
+);
+
 /** Tabelle con row-level security per org_id (organization usa la propria colonna id). */
 export const TENANT_TABLES = [
   "app_user",
@@ -682,4 +888,11 @@ export const TENANT_TABLES = [
   "model_route",
   "model_call",
   "claim_check",
+  "conversation",
+  "chat_message",
+  "concept_correction",
+  "space_follow",
+  "notification",
+  "change_log",
+  "answer_test_case",
 ] as const;

@@ -173,6 +173,8 @@ export async function updateConcept(
       title: frontmatter.title ?? null,
       status: frontmatter.status ?? "draft",
       humanEdited: human ? true : sql`${concept.humanEdited}`,
+      // una nuova versione riparte con la propria scadenza
+      staleSince: null,
     })
     .where(
       and(
@@ -215,6 +217,8 @@ export async function listVisibleConcepts(
       title: concept.title,
       status: concept.status,
       currentVersion: concept.currentVersion,
+      humanEdited: concept.humanEdited,
+      staleSince: concept.staleSince,
     })
     .from(concept)
     .where(

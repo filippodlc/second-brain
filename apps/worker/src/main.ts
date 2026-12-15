@@ -5,6 +5,7 @@ import { createFactcheckDeps, createGateway, createIndexingDeps } from "./deps.t
 import { handleVerifyConcept } from "./factcheck.ts";
 import { handleIndexDocument, handleSummarizeFolder } from "./indexing.ts";
 import { handleRefreshPermissions, QUEUES } from "./jobs.ts";
+import { handleStaleScan } from "./stale.ts";
 
 const appUrl = process.env.APP_DATABASE_URL;
 // pg-boss crea il proprio schema: serve un ruolo con il permesso CREATE sul database
@@ -45,6 +46,19 @@ await boss.work(QUEUES.verifyConcept, { localConcurrency }, async ([job]) => {
   const res = await handleVerifyConcept(factcheckDeps, job!.data);
   console.log(`concept.verify ${job!.id}:`, JSON.stringify(res));
   return res;
+});
+// revisione periodica dei concept scaduti: una scansione pianificata che si divide per organizzazione
+await boss.createQueue(QUEUES.staleScan, { policy: "stately" });
+await boss.schedule(QUEUES.staleScan, process.env.STALE_SCAN_CRON ?? "0 6 * * *", {}, { tz: process.env.STALE_SCAN_TZ ?? "Europe/Rome", singletonKey: "all" });
+const staleDeps = {
+  db,
+  defaultDays: process.env.CONCEPT_STALE_DAYS ? Number(process.env.CONCEPT_STALE_DAYS) : undefined,
+  enqueue: async (orgId: string) => {
+    await boss.send(QUEUES.staleScan, { orgId }, { singletonKey: orgId });
+  },
+};
+await boss.work(QUEUES.staleScan, async (jobs) => {
+  for (const job of jobs) console.log(`concepts.stale_scan ${job.id}:`, JSON.stringify(await handleStaleScan(staleDeps, job.data)));
 });
 console.log("worker avviato");
 

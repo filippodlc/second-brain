@@ -16,6 +16,7 @@ import {
 } from "../schema.ts";
 import { audit } from "./audit.ts";
 import { createConcept, updateConcept } from "./concepts.ts";
+import { appendChangeLog } from "./notifications.ts";
 
 // ---------------------------------------------------------------------------
 // Indicizzazione di un documento
@@ -265,6 +266,7 @@ export async function saveIndexResult(
     if (!existing) {
       const c = await createConcept(tx, { spaceId: d.spaceId, folderId: d.folderId, path: gen.path, ...content });
       changes.created.push(c.id);
+    await appendChangeLog(tx, { spaceId: d.spaceId, conceptId: c.id, conceptPath: gen.path, action: "creato", actor: input.generator, summary: `da ${d.name} (revisione ${d.revision})` });
       continue;
     }
     const [current] = await tx
@@ -290,10 +292,13 @@ export async function saveIndexResult(
     if (existing.humanEdited || !onlyThisDocument(existing.id)) {
       await propose(tx, orgId, existing, input, gen, existing.humanEdited ? "human_edited" : "shared_sources");
       changes.proposed.push(existing.id);
+    await appendChangeLog(tx, { spaceId: d.spaceId, conceptId: existing.id, conceptPath: existing.path, action: "proposta", actor: input.generator, summary: `differenza da ${d.name} (revisione ${d.revision}) in attesa di revisione` });
       continue;
     }
     await updateConcept(tx, existing.id, existing.currentVersion, content);
     changes.updated.push(existing.id);
+    await appendChangeLog(tx, { spaceId: d.spaceId, conceptId: existing.id, conceptPath: existing.path, action: "aggiornato", actor: input.generator, summary: `da ${d.name} (revisione ${d.revision})` });
+
   }
 
   for (const p of previous) {
@@ -323,6 +328,8 @@ export async function saveIndexResult(
       changeNote: `non più presente in ${d.name} (revisione ${d.revision})`,
     });
     changes.deprecated.push(p.id);
+    await appendChangeLog(tx, { spaceId: d.spaceId, conceptId: p.id, conceptPath: p.path, action: "deprecato", actor: input.generator, summary: `non più presente in ${d.name} (revisione ${d.revision})` });
+
   }
 
   await tx
