@@ -315,10 +315,20 @@ export const conceptVersion = pgTable(
     /** Versione dei prompt usata, per l'idempotenza delle rigenerazioni. */
     promptVersion: text("prompt_version"),
     changeNote: text("change_note"),
+    /** Testo per la ricerca full-text: titolo, descrizione e corpo. */
+    tsv: tsvector("tsv")
+      .notNull()
+      .generatedAlwaysAs(
+        sql`to_tsvector('italian', coalesce(frontmatter->>'title', '') || ' ' || coalesce(frontmatter->>'description', '') || ' ' || body)`,
+      ),
+    /** Embedding di titolo, descrizione e corpo, per la ricerca vettoriale sui concept. */
+    embedding: anyVector("embedding"),
+    embeddingModel: text("embedding_model"),
     createdAt: createdAt(),
   },
   (t) => [
     unique("concept_version_uq").on(t.conceptId, t.version),
+    index("concept_version_tsv_idx").using("gin", t.tsv),
     unique("concept_version_org_uq").on(t.orgId, t.conceptId, t.version),
     foreignKey({ columns: [t.orgId, t.conceptId], foreignColumns: [concept.orgId, concept.id] }).onDelete(
       "cascade",
@@ -605,6 +615,51 @@ export const auditLog = pgTable(
   (t) => [index("audit_log_org_time_idx").on(t.orgId, t.createdAt)],
 );
 
+// ---------------------------------------------------------------------------
+// Fact checking
+// ---------------------------------------------------------------------------
+
+/**
+ * Verifica di una coppia affermazione-fonte di una versione di un concept: segnali raccolti (controlli
+ * strutturali e di accesso, match testuale, pre-filtro, giudice LLM, secondo parere) ed esito del decision model.
+ * Le righe in_review formano la coda di revisione umana.
+ */
+export const claimCheck = pgTable(
+  "claim_check",
+  {
+    id: id(),
+    orgId: orgId(),
+    conceptId: uuid("concept_id").notNull(),
+    conceptVersion: integer("concept_version").notNull(),
+    /** Posizione della frase nel corpo del concept. */
+    claimIndex: integer("claim_index").notNull(),
+    claim: text("claim").notNull(),
+    /** sources[].id citato dalla nota. */
+    sourceKey: text("source_key").notNull(),
+    outcome: verificationStatus("outcome").notNull(),
+    /** Regola del decision model che ha deciso l'esito. */
+    reason: text("reason").notNull(),
+    signals: jsonb("signals").$type<Record<string, unknown>>().notNull().default({}),
+    /** Frase della fonte che giustifica il verdetto, se il giudice l'ha indicata. */
+    evidence: text("evidence"),
+    checkedBy: text("checked_by").notNull(),
+    reviewedBy: uuid("reviewed_by"),
+    reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+    reviewNote: text("review_note"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("claim_check_org_id_uq").on(t.orgId, t.id),
+    unique("claim_check_claim_uq").on(t.conceptId, t.conceptVersion, t.claimIndex, t.sourceKey),
+    foreignKey({
+      columns: [t.orgId, t.conceptId, t.conceptVersion],
+      foreignColumns: [conceptVersion.orgId, conceptVersion.conceptId, conceptVersion.version],
+    }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.reviewedBy], foreignColumns: [appUser.orgId, appUser.id] }),
+    index("claim_check_outcome_idx").on(t.orgId, t.outcome),
+  ],
+);
+
 /** Tabelle con row-level security per org_id (organization usa la propria colonna id). */
 export const TENANT_TABLES = [
   "app_user",
@@ -626,4 +681,5 @@ export const TENANT_TABLES = [
   "summary_node_document",
   "model_route",
   "model_call",
+  "claim_check",
 ] as const;

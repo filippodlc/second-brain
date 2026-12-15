@@ -109,6 +109,8 @@ export interface GeneratedConceptInput {
   frontmatter: OkfFrontmatter;
   body: string;
   sources: Array<{ sourceKey: string; documentId: string; locator: SbLocator }>;
+  embedding?: number[];
+  embeddingModel?: string;
 }
 
 export interface SaveIndexResultInput {
@@ -256,6 +258,8 @@ export async function saveIndexResult(
       promptVersion: input.promptVersion,
       changeNote: `indicizzazione di ${d.name} (revisione ${d.revision})`,
       sources: gen.sources,
+      embedding: gen.embedding,
+      embeddingModel: gen.embeddingModel,
     };
     const existing = existingByPath.get(gen.path);
     if (!existing) {
@@ -264,10 +268,22 @@ export async function saveIndexResult(
       continue;
     }
     const [current] = await tx
-      .select({ frontmatter: conceptVersion.frontmatter, body: conceptVersion.body })
+      .select({
+        id: conceptVersion.id,
+        frontmatter: conceptVersion.frontmatter,
+        body: conceptVersion.body,
+        embeddingModel: conceptVersion.embeddingModel,
+      })
       .from(conceptVersion)
       .where(and(eq(conceptVersion.conceptId, existing.id), eq(conceptVersion.version, existing.currentVersion)));
     if (current && sameContent(current, gen)) {
+      // contenuto invariato: si aggiorna solo l'embedding se manca o viene da un altro modello
+      if (gen.embedding && current.embeddingModel !== (gen.embeddingModel ?? null)) {
+        await tx
+          .update(conceptVersion)
+          .set({ embedding: gen.embedding, embeddingModel: gen.embeddingModel ?? null })
+          .where(eq(conceptVersion.id, current.id));
+      }
       changes.unchanged.push(existing.id);
       continue;
     }

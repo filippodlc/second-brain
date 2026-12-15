@@ -1,17 +1,22 @@
 import type { z } from "zod";
 import { Semaphore } from "./limiter.ts";
-import type {
-  CallContext,
-  EmbedResult,
-  GenerateRequest,
-  GenerationTask,
-  ModelRoute,
-  ModelTarget,
-  ModelTask,
-  ProviderAdapter,
-  RouteTable,
-  Usage,
-  UsageRecorder,
+import {
+  DISABLED_PROVIDER,
+  ModelResponseError,
+  type CallContext,
+  type DecisionRequest,
+  type DecisionResult,
+  type DecisionTask,
+  type EmbedResult,
+  type GenerateRequest,
+  type GenerationTask,
+  type ModelRoute,
+  type ModelTarget,
+  type ModelTask,
+  type ProviderAdapter,
+  type RouteTable,
+  type Usage,
+  type UsageRecorder,
 } from "./types.ts";
 
 export interface ModelGatewayOptions {
@@ -53,7 +58,9 @@ export class ModelGateway {
     if (!Number.isInteger(options.embeddingDimensions) || options.embeddingDimensions < 1) {
       throw new Error(`dimensioni degli embedding non valide: ${options.embeddingDimensions}`);
     }
-    for (const [task, route] of Object.entries(options.routes)) this.#adapterFor(route, task as ModelTask);
+    for (const [task, route] of Object.entries(options.routes)) {
+      if (route.provider !== DISABLED_PROVIDER) this.#adapterFor(route, task as ModelTask);
+    }
   }
 
   get embeddingDimensions(): number {
@@ -69,6 +76,32 @@ export class ModelGateway {
   async modelKey(orgId: string, task: ModelTask): Promise<string> {
     const r = await this.route(orgId, task);
     return `${r.provider}:${r.model}`;
+  }
+
+  /** true se il compito ha un modello configurato (provider diverso da "none"). */
+  async enabled(orgId: string, task: ModelTask): Promise<boolean> {
+    return (await this.route(orgId, task)).provider !== DISABLED_PROVIDER;
+  }
+
+  /**
+   * Domande chiuse a un modello decisionale. Controlla che ogni risposta sia presente, del tipo chiesto e con
+   * probabilità valide; un compito disattivato fallisce: il chiamante deve verificare prima con enabled().
+   */
+  async decide(ctx: CallContext, task: DecisionTask, req: DecisionRequest): Promise<DecisionResult["answers"]> {
+    return this.#withFallback(ctx, task, async (route, adapter) => {
+      if (!adapter.decide) throw new Error(`il fornitore ${adapter.name} non è un modello decisionale`);
+      const res = await adapter.decide(route, req, task);
+      for (const [key, q] of Object.entries(req.questions)) {
+        const a = res.answers[key];
+        const ok =
+          a?.type === q.type &&
+          (a.type === "noul"
+            ? a.yes >= 0 && a.yes <= 1
+            : q.type === "choice" && a.choice in q.criteria && Object.values(a.probabilities).every((p) => p >= 0 && p <= 1));
+        if (!ok) throw new ModelResponseError(`risposta decisionale non valida per ${key}`);
+      }
+      return { value: res.answers, usage: res.usage };
+    });
   }
 
   async generateText(ctx: CallContext, task: GenerationTask, req: GenerateRequest): Promise<string> {
@@ -118,6 +151,7 @@ export class ModelGateway {
   }
 
   #adapterFor(target: ModelTarget, task: ModelTask): ProviderAdapter {
+    if (target.provider === DISABLED_PROVIDER) throw new Error(`compito ${task}: disattivato nelle rotte`);
     const adapter = this.#adapters.get(target.provider);
     if (!adapter) throw new Error(`compito ${task}: fornitore non registrato "${target.provider}"`);
     return adapter;

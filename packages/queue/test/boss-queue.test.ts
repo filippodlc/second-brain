@@ -32,4 +32,12 @@ describe("code pg-boss", () => {
     const jobs = await boss.findJobs(QUEUES.indexDocument, { key: job.documentId });
     expect(jobs).toHaveLength(1);
   });
+
+  it("una sola verifica in attesa per concept", async () => {
+    const job = { orgId: randomUUID(), conceptId: randomUUID() };
+    await queue.verifyConcept(job);
+    await queue.verifyConcept(job);
+    const jobs = await boss.findJobs(QUEUES.verifyConcept, { key: job.conceptId });
+    expect(jobs).toHaveLength(1);
+  });
 });

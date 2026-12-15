@@ -26,9 +26,15 @@ importers:
       '@hono/node-server':
         specifier: ^2.1.13
         version: 2.1.13(hono@5.0.3)
+      '@sb/answering':
+        specifier: workspace:*
+        version: link:../../packages/answering
       '@sb/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@sb/models':
+        specifier: workspace:*
+        version: link:../../packages/models
       '@sb/queue':
         specifier: workspace:*
         version: link:../../packages/queue
@@ -75,6 +81,9 @@ importers:
 
   apps/worker:
     dependencies:
+      '@sb/answering':
+        specifier: workspace:*
+        version: link:../../packages/answering
       '@sb/db':
         specifier: workspace:*
         version: link:../../packages/db
@@ -103,6 +112,24 @@ importers:
       drizzle-orm:
         specifier: ^0.45.4
         version: 0.45.4(@opentelemetry/api@1.10.0)(@types/pg@8.23.1)(pg@8.23.1)
+
+  packages/answering:
+    dependencies:
+      '@sb/db':
+        specifier: workspace:*
+        version: link:../db
+      '@sb/indexing':
+        specifier: workspace:*
+        version: link:../indexing
+      '@sb/models':
+        specifier: workspace:*
+        version: link:../models
+      '@sb/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
   packages/db:
     dependencies:

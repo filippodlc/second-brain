@@ -17,7 +17,7 @@ import { okfFrontmatterSchema } from "@sb/shared";
 import { contentHash, documentStorageKey, MemoryStorage } from "@sb/storage";
 import { createGateway } from "../src/deps.ts";
 import { handleIndexDocument, handleSummarizeFolder, PIPELINE_VERSION, type IndexingDeps } from "../src/indexing.ts";
-import type { IndexDocumentJob, JobQueue, SummarizeFolderJob } from "@sb/queue";
+import type { IndexDocumentJob, JobQueue, SummarizeFolderJob, VerifyConceptJob } from "@sb/queue";
 import { addFolder, addSpace, addUser, appDb, createOrg, TEST_EMBEDDING_DIMENSIONS } from "../../../packages/db/test/helpers.ts";
 
 const { db, pool } = appDb();
@@ -26,6 +26,10 @@ afterAll(() => pool.end());
 class RecordingQueue implements JobQueue {
   indexed: IndexDocumentJob[] = [];
   folders: SummarizeFolderJob[] = [];
+  verified: VerifyConceptJob[] = [];
+  async verifyConcept(job: VerifyConceptJob) {
+    this.verified.push(job);
+  }
   async indexDocument(job: IndexDocumentJob) {
     this.indexed.push(job);
   }

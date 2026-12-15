@@ -1,0 +1,20 @@
+{
+  "description": "Soglie per il cambio modello: il candidato passa solo se nessuna regola fallisce rispetto alla configurazione attuale (baseline).",
+  "absolute": {
+    "permissions.leaks": { "max": 0 },
+    "format.failedCalls": { "max": 0 }
+  },
+  "relative": {
+    "citations.falseAccepted": { "direction": "lower", "tolerance": 0 },
+    "citations.trueRejected": { "direction": "lower", "tolerance": 1 },
+    "retrieval.recallAtK": { "direction": "higher", "tolerance": 0.02 },
+    "retrieval.mrr": { "direction": "higher", "tolerance": 0.03 },
+    "answers.correctRate": { "direction": "higher", "tolerance": 0.03 },
+    "answers.citationSupportRate": { "direction": "higher", "tolerance": 0.03 },
+    "answers.uncitedSentenceRate": { "direction": "lower", "tolerance": 0.02 },
+    "unanswerable.notFoundRate": { "direction": "higher", "tolerance": 0 },
+    "summaries.keyPointCoverage": { "direction": "higher", "tolerance": 0.05 },
+    "summaries.unsupported": { "direction": "lower", "tolerance": 0 },
+    "format.okfInvalid": { "direction": "lower", "tolerance": 0 }
+  }
+}

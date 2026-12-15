@@ -36,6 +36,20 @@
       "when": 1797341375145,
       "tag": "0004_rls_indexing",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797343498090,
+      "tag": "0005_search_factcheck",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797343504058,
+      "tag": "0006_rls_factcheck",
+      "breakpoints": true
     }
   ]
 }

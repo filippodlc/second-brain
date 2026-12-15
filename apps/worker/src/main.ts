@@ -1,7 +1,8 @@
 import { PgBoss } from "pg-boss";
 import { createDb } from "@sb/db";
 import { createBossQueue } from "@sb/queue";
-import { createIndexingDeps } from "./deps.ts";
+import { createFactcheckDeps, createGateway, createIndexingDeps } from "./deps.ts";
+import { handleVerifyConcept } from "./factcheck.ts";
 import { handleIndexDocument, handleSummarizeFolder } from "./indexing.ts";
 import { handleRefreshPermissions, QUEUES } from "./jobs.ts";
 
@@ -17,7 +18,9 @@ boss.on("error", (err) => console.error("pg-boss", err));
 await boss.start();
 await boss.createQueue(QUEUES.refreshPermissions);
 const queue = await createBossQueue(boss, { debounceSeconds: Number(process.env.INDEX_DEBOUNCE_SECONDS ?? 120) });
-const deps = createIndexingDeps(db, queue);
+const gateway = createGateway(db);
+const deps = createIndexingDeps(db, queue, process.env, gateway);
+const factcheckDeps = createFactcheckDeps(db, gateway);
 
 // documenti in parallelo: più processi worker, e più job per processo
 const localConcurrency = Number(process.env.WORKER_DOCUMENT_CONCURRENCY ?? 2);
@@ -36,6 +39,11 @@ await boss.work(QUEUES.indexDocument, { localConcurrency }, async ([job]) => {
 await boss.work(QUEUES.summarizeFolder, { localConcurrency }, async ([job]) => {
   const res = await handleSummarizeFolder(deps, job!.data);
   console.log(`folder.summarize ${job!.id}:`, JSON.stringify(res));
+  return res;
+});
+await boss.work(QUEUES.verifyConcept, { localConcurrency }, async ([job]) => {
+  const res = await handleVerifyConcept(factcheckDeps, job!.data);
+  console.log(`concept.verify ${job!.id}:`, JSON.stringify(res));
   return res;
 });
 console.log("worker avviato");

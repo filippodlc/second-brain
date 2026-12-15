@@ -35,8 +35,17 @@ import { mapConcurrent, type ModelGateway } from "@sb/models";
 import { contentHash, type BlobStorage } from "@sb/storage";
 import { indexDocumentSchema, summarizeFolderSchema, type JobQueue } from "@sb/queue";
 
-/** Versione della pipeline: cambia quando cambiano prompt o chunking, e rende rieseguibili i documenti. */
-export const PIPELINE_VERSION = `indexing/${PROMPT_VERSION}`;
+/**
+ * Versione della pipeline: cambia quando cambiano prompt, chunking o ciò che si salva, e rende rieseguibili
+ * i documenti. Il suffisso /2 aggiunge gli embedding dei concept: una reindicizzazione riusa riassunti ed
+ * embedding dei chunk e rifà solo il reduce.
+ */
+export const PIPELINE_VERSION = `indexing/${PROMPT_VERSION}/2`;
+
+/** Testo da cui si calcola l'embedding di un concept: titolo, descrizione e corpo senza note. */
+export function conceptEmbeddingText(c: { frontmatter: { title?: string; description?: string }; body: string }): string {
+  return [c.frontmatter.title, c.frontmatter.description, stripNotes(c.body)].filter(Boolean).join("\n\n");
+}
 
 export interface IndexingDeps {
   db: Db;
@@ -145,6 +154,9 @@ export async function handleIndexDocument(deps: IndexingDeps, data: unknown): Pr
       generatedAt,
       spaceSlug: begin.spaceSlug,
     });
+    // embedding dei concept, per la ricerca vettoriale sui concept
+    const conceptVectors = concepts.length ? (await gateway.embed(ctx, concepts.map(conceptEmbeddingText))).vectors : [];
+    const conceptsWithEmbedding = concepts.map((c, i) => ({ ...c, embedding: conceptVectors[i], embeddingModel }));
     const summary =
       resolveCitations(extraction.summary, sourceDoc, new Map(chunkRefs.map((c) => [c.ordinal, c])))?.body ??
       extraction.summary.replace(/\[\^[^\]]*\]/g, "").trim();
@@ -166,13 +178,17 @@ export async function handleIndexDocument(deps: IndexingDeps, data: unknown): Pr
         generator: GENERATOR,
         summary,
         chunks: indexed,
-        concepts,
+        concepts: conceptsWithEmbedding,
       }),
     );
     // un caricamento più recente è già in coda: questo risultato si scarta senza segnare errori
     if (saved.superseded) return { status: "superseded" };
 
     await deps.queue.summarizeFolder({ orgId: job.orgId, spaceId: doc.spaceId, folderId: doc.folderId });
+    // fact checking delle nuove versioni dei concept
+    for (const conceptId of [...saved.concepts.created, ...saved.concepts.updated]) {
+      await deps.queue.verifyConcept({ orgId: job.orgId, conceptId });
+    }
     return {
       status: "indexed",
       chunks: chunks.length,

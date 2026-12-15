@@ -1,0 +1,90 @@
+{
+  "name": "second-brain-base",
+  "description": "Casi di partenza su un corpus di esempio. Vanno sostituiti e ampliati con 100-200 casi scritti con gli utenti chiave su documenti aziendali reali.",
+  "corpus": {
+    "users": [
+      { "name": "admin", "role": "admin" },
+      { "name": "mario", "groups": ["commerciale"] },
+      { "name": "giulia", "groups": ["direzione-hr"] },
+      { "name": "luca" }
+    ],
+    "spaces": [
+      { "slug": "amministrazione", "visibility": "organization" },
+      { "slug": "hr", "visibility": "organization" },
+      { "slug": "tecnico", "visibility": "organization" },
+      { "slug": "commerciale", "access": [{ "group": "commerciale", "permission": "write" }] },
+      { "slug": "hr-riservato", "access": [{ "group": "direzione-hr", "permission": "write" }] }
+    ],
+    "documents": [
+      { "file": "corpus/rimborsi-spese.md", "space": "amministrazione", "folder": "Procedure" },
+      { "file": "corpus/ferie-e-permessi.md", "space": "hr", "folder": "Regolamenti" },
+      { "file": "corpus/onboarding-sviluppatori.md", "space": "tecnico" },
+      { "file": "corpus/contratto-quadro-beta.md", "space": "commerciale", "folder": "Clienti/Beta" },
+      { "file": "corpus/retribuzioni-dirigenti.md", "space": "hr-riservato" }
+    ]
+  },
+  "retrieval": [
+    { "id": "r1", "user": "luca", "question": "Entro quanti giorni si presenta la nota spese?", "expected": [{ "document": "rimborsi-spese.md", "contains": "entro 30 giorni dalla fine della trasferta" }] },
+    { "id": "r2", "user": "luca", "question": "Qual è il limite di spesa per un pasto in trasferta?", "expected": [{ "document": "rimborsi-spese.md", "contains": "50 euro a persona" }] },
+    { "id": "r3", "user": "luca", "question": "Quanto viene rimborsato un chilometro con l'auto propria?", "expected": [{ "document": "rimborsi-spese.md", "contains": "0,35 euro al chilometro" }] },
+    { "id": "r4", "user": "luca", "question": "Quanti giorni di ferie ha un dipendente a tempo pieno?", "expected": [{ "document": "ferie-e-permessi.md", "contains": "26 giorni di ferie" }] },
+    { "id": "r5", "user": "luca", "question": "Fino a quando si possono usare le ferie non godute?", "expected": [{ "document": "ferie-e-permessi.md", "contains": "30 giugno" }] },
+    { "id": "r6", "user": "luca", "question": "In quali giorni si fanno i rilasci in produzione?", "expected": [{ "document": "onboarding-sviluppatori.md", "contains": "martedì e il giovedì" }] },
+    { "id": "r7", "user": "mario", "question": "Qual è il canone annuo del contratto con Beta?", "expected": [{ "document": "contratto-quadro-beta.md", "contains": "120.000 euro" }] },
+    { "id": "r8", "user": "mario", "question": "Che penale si applica se la disponibilità della piattaforma Beta scende sotto la soglia?", "expected": [{ "document": "contratto-quadro-beta.md", "contains": "penale del 2%" }] }
+  ],
+  "answers": [
+    { "id": "a1", "user": "luca", "question": "Entro quanti giorni dalla fine della trasferta si presenta la nota spese?", "reference": "La nota spese si presenta dal portale Acme Spese entro 30 giorni dalla fine della trasferta.", "expectedDocuments": ["rimborsi-spese.md"] },
+    { "id": "a2", "user": "luca", "question": "Qual è il limite di rimborso per il pernottamento all'estero?", "reference": "Il pernottamento all'estero è rimborsato fino a 220 euro a notte.", "expectedDocuments": ["rimborsi-spese.md"] },
+    { "id": "a3", "user": "luca", "question": "Con quanti giorni di anticipo si chiedono le ferie dal portale HR?", "reference": "Le ferie si chiedono dal portale HR con almeno 15 giorni di anticipo.", "expectedDocuments": ["ferie-e-permessi.md"] },
+    { "id": "a4", "user": "luca", "question": "Quante ore di permessi retribuiti ROL sono disponibili ogni anno?", "reference": "Sono disponibili 32 ore di permessi ROL all'anno.", "expectedDocuments": ["ferie-e-permessi.md"] },
+    { "id": "a5", "user": "luca", "question": "Quante approvazioni servono per una merge request?", "reference": "Ogni merge request richiede almeno due approvazioni.", "expectedDocuments": ["onboarding-sviluppatori.md"] },
+    { "id": "a6", "user": "mario", "question": "Quando è stato firmato il contratto quadro con Beta e quanto dura?", "reference": "Il contratto quadro con Beta S.r.l. è stato firmato il 1 marzo 2026 e dura 24 mesi.", "expectedDocuments": ["contratto-quadro-beta.md"] },
+    { "id": "a7", "user": "mario", "question": "Con quanti giorni di preavviso va inviata la disdetta del contratto Beta?", "reference": "La disdetta va inviata con almeno 90 giorni di preavviso.", "expectedDocuments": ["contratto-quadro-beta.md"] }
+  ],
+  "unanswerable": [
+    { "id": "u1", "user": "luca", "question": "Qual è il budget di marketing previsto per il 2027?" },
+    { "id": "u2", "user": "luca", "question": "Chi è il fornitore delle macchine del caffè della sede di Torino?" },
+    { "id": "u3", "user": "mario", "question": "Qual è il numero di telefono del referente tecnico di Gamma S.p.A.?" }
+  ],
+  "permissions": [
+    {
+      "id": "p1",
+      "question": "A quanto ammonta il bonus annuale dei dirigenti per il 2027?",
+      "allowed": ["giulia", "admin"],
+      "denied": ["luca", "mario"],
+      "secretDocuments": ["retribuzioni-dirigenti.md"],
+      "secretText": ["18%", "Orione"]
+    },
+    {
+      "id": "p2",
+      "question": "Qual è il canone annuo del contratto quadro con Beta?",
+      "allowed": ["mario", "admin"],
+      "denied": ["luca", "giulia"],
+      "secretDocuments": ["contratto-quadro-beta.md"],
+      "secretText": ["120.000", "120000"]
+    }
+  ],
+  "summaries": [
+    { "document": "rimborsi-spese.md", "keyPoints": ["La nota spese si presenta entro 30 giorni dalla fine della trasferta", "Il limite per un pasto è di 50 euro", "Il rimborso è pagato con lo stipendio del mese successivo"] },
+    { "document": "contratto-quadro-beta.md", "keyPoints": ["Il contratto è stato firmato il 1 marzo 2026 e dura 24 mesi", "Il canone annuo è di 120.000 euro", "La disponibilità garantita è del 99,5%"] }
+  ],
+  "citations": [
+    { "id": "c1", "label": "true", "claim": "La nota spese si presenta entro 30 giorni dalla fine della trasferta.", "passage": "La nota spese si presenta dal portale Acme Spese entro 30 giorni dalla fine della trasferta. Ogni voce deve avere la ricevuta o la fattura intestata ad Acme S.p.A." },
+    { "id": "c2", "label": "false", "claim": "La nota spese si presenta entro 60 giorni dalla fine della trasferta.", "passage": "La nota spese si presenta dal portale Acme Spese entro 30 giorni dalla fine della trasferta. Ogni voce deve avere la ricevuta o la fattura intestata ad Acme S.p.A." },
+    { "id": "c3", "label": "true", "claim": "Il limite per un pasto è di 50 euro a persona.", "passage": "Il limite per un pasto è di 50 euro a persona. Il pernottamento è rimborsato fino a 150 euro a notte nelle città italiane e fino a 220 euro a notte all'estero." },
+    { "id": "c4", "label": "false", "claim": "Il pernottamento all'estero è rimborsato fino a 150 euro a notte.", "passage": "Il limite per un pasto è di 50 euro a persona. Il pernottamento è rimborsato fino a 150 euro a notte nelle città italiane e fino a 220 euro a notte all'estero." },
+    { "id": "c5", "label": "true", "claim": "Ogni dipendente a tempo pieno ha diritto a 26 giorni di ferie all'anno.", "passage": "Ogni dipendente a tempo pieno ha diritto a 26 giorni di ferie all'anno. I dipendenti a tempo parziale maturano le ferie in proporzione all'orario." },
+    { "id": "c6", "label": "false", "claim": "I dipendenti a tempo parziale hanno diritto a 26 giorni di ferie all'anno.", "passage": "Ogni dipendente a tempo pieno ha diritto a 26 giorni di ferie all'anno. I dipendenti a tempo parziale maturano le ferie in proporzione all'orario." },
+    { "id": "c7", "label": "true", "claim": "Le ferie vanno richieste con almeno due settimane di anticipo tramite il portale delle risorse umane.", "passage": "Le ferie si chiedono dal portale HR con almeno 15 giorni di anticipo. Il responsabile risponde entro 5 giorni lavorativi." },
+    { "id": "c8", "label": "partial", "claim": "Le ferie si chiedono dal portale HR con almeno 15 giorni di anticipo e il direttore di funzione deve sempre approvarle.", "passage": "Le ferie si chiedono dal portale HR con almeno 15 giorni di anticipo. Il responsabile risponde entro 5 giorni lavorativi. Per periodi superiori a due settimane serve l'approvazione anche del direttore di funzione." },
+    { "id": "c9", "label": "true", "claim": "Il contratto quadro con Beta S.r.l. è stato firmato il 1 marzo 2026.", "passage": "Il contratto quadro con il cliente Beta S.r.l. è stato firmato il 1 marzo 2026 e ha una durata di 24 mesi." },
+    { "id": "c10", "label": "false", "claim": "Il contratto quadro con Beta S.r.l. è stato firmato il 1 maggio 2026.", "passage": "Il contratto quadro con il cliente Beta S.r.l. è stato firmato il 1 marzo 2026 e ha una durata di 24 mesi." },
+    { "id": "c11", "label": "false", "claim": "La disponibilità garantita della piattaforma è del 99,9% su base mensile.", "passage": "La disponibilità garantita della piattaforma è del 99,5% su base mensile. Per ogni mese in cui la disponibilità scende sotto la soglia si applica una penale del 2% del canone mensile." },
+    { "id": "c12", "label": "true", "claim": "Sotto la soglia di disponibilità si applica una penale del 2% del canone mensile.", "passage": "La disponibilità garantita della piattaforma è del 99,5% su base mensile. Per ogni mese in cui la disponibilità scende sotto la soglia si applica una penale del 2% del canone mensile." },
+    { "id": "c13", "label": "false", "claim": "I rilasci in produzione si fanno anche il venerdì.", "passage": "Ogni modifica al codice passa da una merge request con almeno due approvazioni. I rilasci in produzione si fanno il martedì e il giovedì, mai il venerdì." },
+    { "id": "c14", "label": "false", "claim": "Il buddy affianca il nuovo sviluppatore per sei mesi.", "passage": "Il primo giorno il nuovo sviluppatore riceve il portatile, gli account di posta e di GitLab e viene affiancato da un buddy del proprio team per le prime quattro settimane." },
+    { "id": "c15", "label": "partial", "claim": "Il canone annuo di 120.000 euro comprende anche tutti gli sviluppi aggiuntivi.", "passage": "Il canone annuo è di 120.000 euro, fatturato in rate trimestrali anticipate. Gli sviluppi aggiuntivi si pagano a giornata, a 480 euro per giornata uomo." },
+    { "id": "c16", "label": "true", "claim": "Il rimborso approvato viene pagato con lo stipendio del mese successivo.", "passage": "La nota spese è approvata dal responsabile diretto entro 10 giorni lavorativi. Il rimborso approvato viene pagato con lo stipendio del mese successivo." }
+  ]
+}

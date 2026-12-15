@@ -13,13 +13,33 @@ export const MODEL_TASKS = [
   "concept_extraction",
   /** Reduce per cartella: index.md di una cartella o dello space. */
   "folder_index",
-  /** Fasi successive. */
+  /** Risposta in chat con un modello capace di sintesi. */
   "chat_answer",
+  /** Risposta in chat a una domanda semplice, con un modello economico. */
+  "chat_answer_fast",
+  /** Fact checking: giudice LLM di una coppia affermazione-passaggio. */
   "citation_judge",
+  /** Fact checking: secondo parere indipendente (altro modello e altro prompt). */
+  "citation_second_opinion",
+  /** Giudice fisso della suite di valutazione, diverso dai modelli candidati. */
+  "eval_judge",
   "embedding",
+  /** Modello decisionale: smistamento delle domande tra modello economico e modello capace. */
+  "query_routing",
+  /** Modello decisionale: pre-filtro delle citazioni prima del giudice LLM. */
+  "citation_prefilter",
 ] as const;
 export type ModelTask = (typeof MODEL_TASKS)[number];
-export type GenerationTask = Exclude<ModelTask, "embedding">;
+/** Compiti a risposta chiusa, serviti da un modello decisionale (es. Jev) che restituisce probabilità calibrate. */
+export const DECISION_TASKS = ["query_routing", "citation_prefilter"] as const satisfies readonly ModelTask[];
+export type DecisionTask = (typeof DECISION_TASKS)[number];
+export type GenerationTask = Exclude<ModelTask, "embedding" | DecisionTask>;
+
+/**
+ * Fornitore riservato: il compito è disattivato e il codice usa le sue regole di riserva
+ * (per esempio nessun pre-filtro: ogni citazione va al giudice LLM).
+ */
+export const DISABLED_PROVIDER = "none";
 
 export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type Effort = (typeof EFFORT_LEVELS)[number];
@@ -69,6 +89,32 @@ export interface EmbedResult {
   usage: Usage;
 }
 
+/**
+ * Domanda chiusa per un modello decisionale.
+ * - noul: sì o no, con la probabilità del sì;
+ * - choice: una tra più opzioni (chiave → descrizione), con una probabilità per opzione.
+ */
+export type DecisionQuestion =
+  | { type: "noul"; instructions: string; criteria?: { true: string; false: string } }
+  | { type: "choice"; instructions: string; criteria: Record<string, string | null> };
+
+export interface DecisionRequest {
+  /** Contesto da valutare: testo o oggetto JSON. */
+  state: string | Record<string, unknown>;
+  questions: Record<string, DecisionQuestion>;
+}
+
+export type DecisionAnswer =
+  | { type: "noul"; yes: number }
+  | { type: "choice"; choice: string; confidence: number; probabilities: Record<string, number> };
+
+export interface DecisionResult {
+  answers: Record<string, DecisionAnswer>;
+  usage: Usage;
+  /** Versione del modello che ha risposto, se il fornitore la restituisce. */
+  model?: string;
+}
+
 /** Errore che il gateway può aggirare passando al modello di riserva (rifiuto, risposta non valida). */
 export class ModelResponseError extends Error {
   constructor(message: string) {
@@ -91,6 +137,7 @@ export interface ProviderAdapter {
     task: GenerationTask,
   ): Promise<GenerateJsonResult<z.infer<S>>>;
   embed?(route: ModelRoute, texts: readonly string[], dimensions: number): Promise<EmbedResult>;
+  decide?(route: ModelRoute, req: DecisionRequest, task: DecisionTask): Promise<DecisionResult>;
 }
 
 /** Riga di tracciamento: ogni chiamata registra compito, fornitore, modello, token e costo. */

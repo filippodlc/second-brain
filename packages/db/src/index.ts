@@ -8,3 +8,5 @@ export * from "./embedding-index.ts";
 export * from "./repo/documents.ts";
 export * from "./repo/indexing.ts";
 export * from "./repo/models.ts";
+export * from "./repo/search.ts";
+export * from "./repo/factcheck.ts";

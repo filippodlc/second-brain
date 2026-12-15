@@ -11,7 +11,9 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.13",
+    "@sb/answering": "workspace:*",
     "@sb/db": "workspace:*",
+    "@sb/models": "workspace:*",
     "@sb/queue": "workspace:*",
     "@sb/shared": "workspace:*",
     "@sb/storage": "workspace:*",
