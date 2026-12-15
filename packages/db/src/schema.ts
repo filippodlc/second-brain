@@ -1,0 +1,471 @@
+import { sql } from "drizzle-orm";
+import {
+  bigserial,
+  boolean,
+  check,
+  customType,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgEnum,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+  uuid,
+  vector,
+} from "drizzle-orm/pg-core";
+import {
+  ACL_EFFECTS,
+  ORG_ROLES,
+  OKF_STATUSES,
+  PERMISSION_LEVELS,
+  PRINCIPAL_TYPES,
+  RESOURCE_TYPES,
+  SPACE_VISIBILITIES,
+  VERIFICATION_STATUSES,
+  type OkfFrontmatter,
+  type SbLocator,
+} from "@sb/shared";
+
+/**
+ * Schema relazionale del second brain.
+ *
+ * Convenzioni:
+ * - ogni tabella porta org_id e ha row-level security (vedi migrazione rls);
+ * - le chiavi esterne includono org_id, così una riga non può puntare a una riga di un'altra organizzazione;
+ * - le dimensioni degli embedding sono fissate qui: cambiarle richiede una reindicizzazione pianificata.
+ */
+
+export const EMBEDDING_DIMENSIONS = 1024;
+
+const tsvector = customType<{ data: string }>({ dataType: () => "tsvector" });
+
+const id = () => uuid("id").primaryKey().defaultRandom();
+const orgId = () => uuid("org_id").notNull();
+const createdAt = () => timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
+const updatedAt = () =>
+  timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow()
+    .$onUpdate(() => new Date());
+
+export const orgRole = pgEnum("org_role", ORG_ROLES);
+export const permissionLevel = pgEnum("permission_level", PERMISSION_LEVELS);
+export const principalType = pgEnum("principal_type", PRINCIPAL_TYPES);
+export const resourceType = pgEnum("resource_type", RESOURCE_TYPES);
+export const aclEffect = pgEnum("acl_effect", ACL_EFFECTS);
+export const spaceVisibility = pgEnum("space_visibility", SPACE_VISIBILITIES);
+export const documentStatus = pgEnum("document_status", ["queued", "processing", "ready", "failed"]);
+export const conceptStatus = pgEnum("concept_status", OKF_STATUSES);
+export const verificationStatus = pgEnum("verification_status", VERIFICATION_STATUSES);
+export const sourceKind = pgEnum("source_kind", ["document", "note"]);
+
+// ---------------------------------------------------------------------------
+// Tenant, utenti, gruppi
+// ---------------------------------------------------------------------------
+
+export const organization = pgTable("organization", {
+  id: id(),
+  name: text("name").notNull(),
+  slug: text("slug").notNull().unique(),
+  plan: text("plan").notNull().default("free"),
+  settings: jsonb("settings").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: createdAt(),
+});
+
+export const appUser = pgTable(
+  "app_user",
+  {
+    id: id(),
+    orgId: orgId().references(() => organization.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    displayName: text("display_name").notNull(),
+    role: orgRole("role").notNull().default("member"),
+    /** Identificativo nell'identity provider (OIDC subject o SCIM id). */
+    externalId: text("external_id"),
+    active: boolean("active").notNull().default(true),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("app_user_org_id_uq").on(t.orgId, t.id),
+    uniqueIndex("app_user_org_email_uq").on(t.orgId, sql`lower(${t.email})`),
+    uniqueIndex("app_user_org_external_uq").on(t.orgId, t.externalId),
+  ],
+);
+
+export const userGroup = pgTable(
+  "user_group",
+  {
+    id: id(),
+    orgId: orgId().references(() => organization.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    externalId: text("external_id"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("user_group_org_id_uq").on(t.orgId, t.id),
+    unique("user_group_org_name_uq").on(t.orgId, t.name),
+    uniqueIndex("user_group_org_external_uq").on(t.orgId, t.externalId),
+  ],
+);
+
+export const groupMember = pgTable(
+  "group_member",
+  {
+    orgId: orgId(),
+    groupId: uuid("group_id").notNull(),
+    userId: uuid("user_id").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.groupId, t.userId] }),
+    foreignKey({ columns: [t.orgId, t.groupId], foreignColumns: [userGroup.orgId, userGroup.id] }).onDelete(
+      "cascade",
+    ),
+    foreignKey({ columns: [t.orgId, t.userId], foreignColumns: [appUser.orgId, appUser.id] }).onDelete("cascade"),
+    index("group_member_user_idx").on(t.userId),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// Space, cartelle, documenti, chunk
+// ---------------------------------------------------------------------------
+
+export const space = pgTable(
+  "space",
+  {
+    id: id(),
+    orgId: orgId().references(() => organization.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    slug: text("slug").notNull(),
+    visibility: spaceVisibility("visibility").notNull().default("private"),
+    createdAt: createdAt(),
+  },
+  (t) => [unique("space_org_id_uq").on(t.orgId, t.id), unique("space_org_slug_uq").on(t.orgId, t.slug)],
+);
+
+export const folder = pgTable(
+  "folder",
+  {
+    id: id(),
+    orgId: orgId(),
+    spaceId: uuid("space_id").notNull(),
+    parentId: uuid("parent_id"),
+    name: text("name").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("folder_org_id_uq").on(t.orgId, t.id),
+    unique("folder_org_space_id_uq").on(t.orgId, t.spaceId, t.id),
+    unique("folder_sibling_name_uq").on(t.spaceId, t.parentId, t.name).nullsNotDistinct(),
+    foreignKey({ columns: [t.orgId, t.spaceId], foreignColumns: [space.orgId, space.id] }).onDelete("cascade"),
+    // la cartella padre deve stare nello stesso space
+    foreignKey({
+      name: "folder_parent_fk",
+      columns: [t.orgId, t.spaceId, t.parentId],
+      foreignColumns: [t.orgId, t.spaceId, t.id],
+    }).onDelete("cascade"),
+    check("folder_not_own_parent", sql`${t.parentId} is null or ${t.parentId} <> ${t.id}`),
+    index("folder_parent_idx").on(t.parentId),
+  ],
+);
+
+export const document = pgTable(
+  "document",
+  {
+    id: id(),
+    orgId: orgId(),
+    spaceId: uuid("space_id").notNull(),
+    folderId: uuid("folder_id"),
+    name: text("name").notNull(),
+    mimeType: text("mime_type").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    /** sha256 del contenuto: se non cambia, l'ingest termina subito. */
+    contentHash: text("content_hash").notNull(),
+    /** Chiave in object storage: org/<org_id>/space/<space_id>/... */
+    storageKey: text("storage_key").notNull(),
+    status: documentStatus("status").notNull().default("queued"),
+    error: text("error"),
+    createdBy: uuid("created_by"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    unique("document_org_id_uq").on(t.orgId, t.id),
+    unique("document_org_space_id_uq").on(t.orgId, t.spaceId, t.id),
+    foreignKey({ columns: [t.orgId, t.spaceId], foreignColumns: [space.orgId, space.id] }).onDelete("cascade"),
+    foreignKey({
+      name: "document_folder_fk",
+      columns: [t.orgId, t.spaceId, t.folderId],
+      foreignColumns: [folder.orgId, folder.spaceId, folder.id],
+    }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.createdBy], foreignColumns: [appUser.orgId, appUser.id] }).onDelete(
+      "set null (created_by)" as "set null",
+    ),
+    index("document_space_folder_idx").on(t.spaceId, t.folderId),
+    index("document_status_idx").on(t.orgId, t.status),
+  ],
+);
+
+export const chunk = pgTable(
+  "chunk",
+  {
+    id: id(),
+    orgId: orgId(),
+    documentId: uuid("document_id").notNull(),
+    ordinal: integer("ordinal").notNull(),
+    /** Percorso di titoli della sezione, es. ["Contratti", "Rinnovi"]. */
+    headingPath: text("heading_path").array().notNull().default(sql`'{}'::text[]`),
+    content: text("content").notNull(),
+    locator: jsonb("locator").$type<SbLocator>().notNull().default({}),
+    tsv: tsvector("tsv")
+      .notNull()
+      .generatedAlwaysAs(sql`to_tsvector('italian', content)`),
+    embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("chunk_document_ordinal_uq").on(t.documentId, t.ordinal),
+    foreignKey({ columns: [t.orgId, t.documentId], foreignColumns: [document.orgId, document.id] }).onDelete(
+      "cascade",
+    ),
+    index("chunk_tsv_idx").using("gin", t.tsv),
+    index("chunk_embedding_idx").using("hnsw", t.embedding.op("vector_cosine_ops")),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// Concept OKF versionati
+// ---------------------------------------------------------------------------
+
+export const concept = pgTable(
+  "concept",
+  {
+    id: id(),
+    orgId: orgId(),
+    spaceId: uuid("space_id").notNull(),
+    folderId: uuid("folder_id"),
+    /** Percorso del file nel bundle OKF dello space, es. "processi/onboarding.md". */
+    path: text("path").notNull(),
+    type: text("type").notNull(),
+    title: text("title"),
+    status: conceptStatus("status").notNull().default("draft"),
+    /** Versione corrente, usata per il controllo ottimistico di concorrenza. */
+    currentVersion: integer("current_version").notNull().default(1),
+    /** true se un umano ha modificato il concept: le rigenerazioni propongono differenze invece di sovrascrivere. */
+    humanEdited: boolean("human_edited").notNull().default(false),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    unique("concept_org_id_uq").on(t.orgId, t.id),
+    unique("concept_space_path_uq").on(t.spaceId, t.path),
+    foreignKey({ columns: [t.orgId, t.spaceId], foreignColumns: [space.orgId, space.id] }).onDelete("cascade"),
+    foreignKey({
+      name: "concept_folder_fk",
+      columns: [t.orgId, t.spaceId, t.folderId],
+      foreignColumns: [folder.orgId, folder.spaceId, folder.id],
+    }).onDelete("cascade"),
+    check("concept_path_md", sql`${t.path} like '%.md' and ${t.path} not like '/%'`),
+  ],
+);
+
+export const conceptVersion = pgTable(
+  "concept_version",
+  {
+    id: id(),
+    orgId: orgId(),
+    conceptId: uuid("concept_id").notNull(),
+    version: integer("version").notNull(),
+    frontmatter: jsonb("frontmatter").$type<OkfFrontmatter>().notNull(),
+    body: text("body").notNull(),
+    /** Attore OKF che ha scritto questa versione: <producer>/<version> o human:<id>. */
+    generatedBy: text("generated_by").notNull(),
+    generatedAt: timestamp("generated_at", { withTimezone: true }).notNull().defaultNow(),
+    /** Versione dei prompt usata, per l'idempotenza delle rigenerazioni. */
+    promptVersion: text("prompt_version"),
+    changeNote: text("change_note"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("concept_version_uq").on(t.conceptId, t.version),
+    unique("concept_version_org_uq").on(t.orgId, t.conceptId, t.version),
+    foreignKey({ columns: [t.orgId, t.conceptId], foreignColumns: [concept.orgId, concept.id] }).onDelete(
+      "cascade",
+    ),
+    check("concept_version_positive", sql`${t.version} > 0`),
+  ],
+);
+
+export const conceptSource = pgTable(
+  "concept_source",
+  {
+    id: id(),
+    orgId: orgId(),
+    conceptId: uuid("concept_id").notNull(),
+    conceptVersion: integer("concept_version").notNull(),
+    /** sources[].id nel frontmatter OKF. */
+    sourceKey: text("source_key").notNull(),
+    kind: sourceKind("kind").notNull().default("document"),
+    documentId: uuid("document_id"),
+    /** Hash del documento letto in generazione: se cambia, la citazione va riverificata. */
+    documentHash: text("document_hash"),
+    /** Per le fonti di tipo nota: testo e autore della dichiarazione. */
+    noteText: text("note_text"),
+    noteAuthorId: uuid("note_author_id"),
+    locator: jsonb("locator").$type<SbLocator>().notNull().default({}),
+    verificationStatus: verificationStatus("verification_status").notNull().default("unverified"),
+    verifiedBy: text("verified_by"),
+    verifiedAt: timestamp("verified_at", { withTimezone: true }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("concept_source_key_uq").on(t.conceptId, t.conceptVersion, t.sourceKey),
+    foreignKey({
+      columns: [t.orgId, t.conceptId, t.conceptVersion],
+      foreignColumns: [conceptVersion.orgId, conceptVersion.conceptId, conceptVersion.version],
+    }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.documentId], foreignColumns: [document.orgId, document.id] }).onDelete(
+      "restrict",
+    ),
+    foreignKey({ columns: [t.orgId, t.noteAuthorId], foreignColumns: [appUser.orgId, appUser.id] }),
+    check(
+      "concept_source_kind",
+      sql`(${t.kind} = 'document' and ${t.documentId} is not null and ${t.documentHash} is not null)
+        or (${t.kind} = 'note' and ${t.noteText} is not null and ${t.noteAuthorId} is not null)`,
+    ),
+    index("concept_source_document_idx").on(t.documentId),
+  ],
+);
+
+/** Link markdown tra concept, indicizzati solo per riferimenti inversi e link rotti. */
+export const conceptLink = pgTable(
+  "concept_link",
+  {
+    orgId: orgId(),
+    fromConceptId: uuid("from_concept_id").notNull(),
+    /** Destinazione così come scritta nel markdown. */
+    target: text("target").notNull(),
+    /** Concept risolto, null se il link è rotto. */
+    toConceptId: uuid("to_concept_id"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.fromConceptId, t.target] }),
+    foreignKey({ columns: [t.orgId, t.fromConceptId], foreignColumns: [concept.orgId, concept.id] }).onDelete(
+      "cascade",
+    ),
+    foreignKey({ columns: [t.orgId, t.toConceptId], foreignColumns: [concept.orgId, concept.id] }).onDelete(
+      "set null (to_concept_id)" as "set null",
+    ),
+    index("concept_link_to_idx").on(t.toConceptId),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// Permessi
+// ---------------------------------------------------------------------------
+
+export const aclEntry = pgTable(
+  "acl_entry",
+  {
+    id: id(),
+    orgId: orgId(),
+    principalType: principalType("principal_type").notNull(),
+    userId: uuid("user_id"),
+    groupId: uuid("group_id"),
+    resourceType: resourceType("resource_type").notNull(),
+    spaceId: uuid("space_id"),
+    folderId: uuid("folder_id"),
+    documentId: uuid("document_id"),
+    permission: permissionLevel("permission").notNull(),
+    effect: aclEffect("effect").notNull().default("allow"),
+    createdBy: uuid("created_by"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.orgId, t.userId], foreignColumns: [appUser.orgId, appUser.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.groupId], foreignColumns: [userGroup.orgId, userGroup.id] }).onDelete(
+      "cascade",
+    ),
+    foreignKey({ columns: [t.orgId, t.spaceId], foreignColumns: [space.orgId, space.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.folderId], foreignColumns: [folder.orgId, folder.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.documentId], foreignColumns: [document.orgId, document.id] }).onDelete(
+      "cascade",
+    ),
+    check(
+      "acl_entry_principal",
+      sql`(${t.principalType} = 'user' and ${t.userId} is not null and ${t.groupId} is null)
+        or (${t.principalType} = 'group' and ${t.groupId} is not null and ${t.userId} is null)`,
+    ),
+    check(
+      "acl_entry_resource",
+      sql`(${t.resourceType} = 'space' and ${t.spaceId} is not null and ${t.folderId} is null and ${t.documentId} is null)
+        or (${t.resourceType} = 'folder' and ${t.folderId} is not null and ${t.spaceId} is null and ${t.documentId} is null)
+        or (${t.resourceType} = 'document' and ${t.documentId} is not null and ${t.spaceId} is null and ${t.folderId} is null)`,
+    ),
+    unique("acl_entry_uq")
+      .on(t.userId, t.groupId, t.spaceId, t.folderId, t.documentId, t.permission, t.effect)
+      .nullsNotDistinct(),
+    index("acl_entry_org_idx").on(t.orgId),
+  ],
+);
+
+/**
+ * Permessi di lettura effettivi, materializzati: la ricerca filtra con un join su questa tabella
+ * prima di calcolare la similarità. Si aggiorna con refreshEffectiveRead quando cambiano ACL, gruppi o documenti.
+ */
+export const effectiveRead = pgTable(
+  "effective_read",
+  {
+    orgId: orgId(),
+    userId: uuid("user_id").notNull(),
+    documentId: uuid("document_id").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.documentId] }),
+    foreignKey({ columns: [t.orgId, t.userId], foreignColumns: [appUser.orgId, appUser.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.documentId], foreignColumns: [document.orgId, document.id] }).onDelete(
+      "cascade",
+    ),
+    index("effective_read_document_idx").on(t.documentId),
+  ],
+);
+
+/** Registro di accessi, modifiche di ACL e verifiche umane. Il ruolo applicativo può solo inserire e leggere. */
+export const auditLog = pgTable(
+  "audit_log",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    orgId: orgId().references(() => organization.id, { onDelete: "cascade" }),
+    /** Attore OKF: human:<id>, process:<id>, ... */
+    actor: text("actor").notNull(),
+    action: text("action").notNull(),
+    resourceType: text("resource_type"),
+    resourceId: uuid("resource_id"),
+    details: jsonb("details").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: createdAt(),
+  },
+  (t) => [index("audit_log_org_time_idx").on(t.orgId, t.createdAt)],
+);
+
+/** Tabelle con row-level security per org_id (organization usa la propria colonna id). */
+export const TENANT_TABLES = [
+  "app_user",
+  "user_group",
+  "group_member",
+  "space",
+  "folder",
+  "document",
+  "chunk",
+  "concept",
+  "concept_version",
+  "concept_source",
+  "concept_link",
+  "acl_entry",
+  "effective_read",
+  "audit_log",
+] as const;
