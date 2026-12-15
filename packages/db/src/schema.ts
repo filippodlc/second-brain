@@ -8,6 +8,7 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgEnum,
   pgTable,
   primaryKey,
@@ -16,7 +17,6 @@ import {
   unique,
   uniqueIndex,
   uuid,
-  vector,
 } from "drizzle-orm/pg-core";
 import {
   ACL_EFFECTS,
@@ -37,12 +37,19 @@ import {
  * Convenzioni:
  * - ogni tabella porta org_id e ha row-level security (vedi migrazione rls);
  * - le chiavi esterne includono org_id, così una riga non può puntare a una riga di un'altra organizzazione;
- * - le dimensioni degli embedding sono fissate qui: cambiarle richiede una reindicizzazione pianificata.
+ * - gli embedding sono pgvector senza dimensioni fisse: le dimensioni dipendono dal modello configurato
+ *   (EMBEDDING_DIMENSIONS) e l'indice HNSW si crea per quelle dimensioni (vedi embedding-index.ts).
+ *   Cambiare modello o dimensioni richiede una reindicizzazione pianificata.
  */
 
-export const EMBEDDING_DIMENSIONS = 1024;
-
 const tsvector = customType<{ data: string }>({ dataType: () => "tsvector" });
+
+/** vector senza dimensioni: ogni riga ha le dimensioni del modello che l'ha prodotta. */
+const anyVector = customType<{ data: number[]; driverData: string }>({
+  dataType: () => "vector",
+  toDriver: (v) => `[${v.join(",")}]`,
+  fromDriver: (v) => (typeof v === "string" ? (JSON.parse(v) as number[]) : (v as unknown as number[])),
+});
 
 const id = () => uuid("id").primaryKey().defaultRandom();
 const orgId = () => uuid("org_id").notNull();
@@ -63,6 +70,7 @@ export const documentStatus = pgEnum("document_status", ["queued", "processing",
 export const conceptStatus = pgEnum("concept_status", OKF_STATUSES);
 export const verificationStatus = pgEnum("verification_status", VERIFICATION_STATUSES);
 export const sourceKind = pgEnum("source_kind", ["document", "note"]);
+export const proposalStatus = pgEnum("proposal_status", ["pending", "accepted", "rejected"]);
 
 // ---------------------------------------------------------------------------
 // Tenant, utenti, gruppi
@@ -190,12 +198,22 @@ export const document = pgTable(
     storageKey: text("storage_key").notNull(),
     status: documentStatus("status").notNull().default("queued"),
     error: text("error"),
+    /** Numero di versione del contenuto: cresce a ogni aggiornamento con hash diverso. */
+    revision: integer("revision").notNull().default(1),
+    /** Hash e versione della pipeline dell'ultima indicizzazione riuscita: se coincidono, il job termina subito. */
+    indexedHash: text("indexed_hash"),
+    pipelineVersion: text("pipeline_version"),
+    indexedAt: timestamp("indexed_at", { withTimezone: true }),
+    /** Riassunto del documento (reduce per documento), con note [^id] verso i chunk. */
+    summary: text("summary"),
     createdBy: uuid("created_by"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
   (t) => [
     unique("document_org_id_uq").on(t.orgId, t.id),
+    // un nome per cartella: un nuovo caricamento con lo stesso nome è un aggiornamento
+    unique("document_name_uq").on(t.spaceId, t.folderId, t.name).nullsNotDistinct(),
     unique("document_org_space_id_uq").on(t.orgId, t.spaceId, t.id),
     foreignKey({ columns: [t.orgId, t.spaceId], foreignColumns: [space.orgId, space.id] }).onDelete("cascade"),
     foreignKey({
@@ -225,7 +243,15 @@ export const chunk = pgTable(
     tsv: tsvector("tsv")
       .notNull()
       .generatedAlwaysAs(sql`to_tsvector('italian', content)`),
-    embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
+    /** sha256 di titoli e contenuto: un chunk invariato riusa riassunto ed embedding. */
+    contentHash: text("content_hash").notNull(),
+    embedding: anyVector("embedding"),
+    /** <fornitore>:<modello> che ha prodotto l'embedding. */
+    embeddingModel: text("embedding_model"),
+    /** Riassunto del chunk (map). */
+    summary: text("summary"),
+    /** Chiave di idempotenza del riassunto: hash di contenuto, versione del prompt e modello. */
+    summaryKey: text("summary_key"),
     createdAt: createdAt(),
   },
   (t) => [
@@ -234,7 +260,7 @@ export const chunk = pgTable(
       "cascade",
     ),
     index("chunk_tsv_idx").using("gin", t.tsv),
-    index("chunk_embedding_idx").using("hnsw", t.embedding.op("vector_cosine_ops")),
+    index("chunk_content_hash_idx").on(t.documentId, t.contentHash),
   ],
 );
 
@@ -365,6 +391,133 @@ export const conceptLink = pgTable(
   ],
 );
 
+/**
+ * Proposta di modifica di un concept corretto a mano (o condiviso con altri documenti): la rigenerazione
+ * non lo sovrascrive, propone una differenza che un revisore accetta o rifiuta.
+ */
+export const conceptProposal = pgTable(
+  "concept_proposal",
+  {
+    id: id(),
+    orgId: orgId(),
+    conceptId: uuid("concept_id").notNull(),
+    /** Versione del concept su cui è calcolata la proposta. */
+    baseVersion: integer("base_version").notNull(),
+    frontmatter: jsonb("frontmatter").$type<OkfFrontmatter>().notNull(),
+    body: text("body").notNull(),
+    /** Fonti della proposta, nel formato di ConceptSourceInput. */
+    sources: jsonb("sources").$type<Array<{ sourceKey: string; documentId: string; locator: SbLocator }>>().notNull(),
+    generatedBy: text("generated_by").notNull(),
+    promptVersion: text("prompt_version"),
+    /** Documento la cui indicizzazione ha prodotto la proposta. */
+    documentId: uuid("document_id"),
+    reason: text("reason").notNull(),
+    status: proposalStatus("status").notNull().default("pending"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.orgId, t.conceptId], foreignColumns: [concept.orgId, concept.id] }).onDelete("cascade"),
+    foreignKey({ columns: [t.orgId, t.documentId], foreignColumns: [document.orgId, document.id] }).onDelete(
+      "set null (document_id)" as "set null",
+    ),
+    index("concept_proposal_concept_idx").on(t.conceptId, t.status),
+  ],
+);
+
+/**
+ * Riassunto gerarchico (index.md) di una cartella o della radice dello space (folder_id null).
+ * Una cartella può averne più di uno: ognuno copre solo contenuti con lo stesso pubblico (audience_key),
+ * così un riassunto non fa trapelare documenti riservati.
+ */
+export const summaryNode = pgTable(
+  "summary_node",
+  {
+    id: id(),
+    orgId: orgId(),
+    spaceId: uuid("space_id").notNull(),
+    folderId: uuid("folder_id"),
+    /** Hash dell'insieme di utenti che possono leggere tutti i documenti coperti. */
+    audienceKey: text("audience_key").notNull(),
+    /** Panoramica generata. */
+    overview: text("overview").notNull(),
+    /** index.md completo, pronto per l'export del bundle. */
+    body: text("body").notNull(),
+    /** Hash degli input: se non cambia, la rigenerazione si salta. */
+    inputHash: text("input_hash").notNull(),
+    promptVersion: text("prompt_version").notNull(),
+    generatedBy: text("generated_by").notNull(),
+    generatedAt: timestamp("generated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("summary_node_org_id_uq").on(t.orgId, t.id),
+    unique("summary_node_audience_uq").on(t.spaceId, t.folderId, t.audienceKey).nullsNotDistinct(),
+    foreignKey({ columns: [t.orgId, t.spaceId], foreignColumns: [space.orgId, space.id] }).onDelete("cascade"),
+    foreignKey({
+      name: "summary_node_folder_fk",
+      columns: [t.orgId, t.spaceId, t.folderId],
+      foreignColumns: [folder.orgId, folder.spaceId, folder.id],
+    }).onDelete("cascade"),
+  ],
+);
+
+/** Documenti coperti da un riassunto, anche attraverso le sottocartelle: servono per il filtro dei permessi. */
+export const summaryNodeDocument = pgTable(
+  "summary_node_document",
+  {
+    orgId: orgId(),
+    nodeId: uuid("node_id").notNull(),
+    documentId: uuid("document_id").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.nodeId, t.documentId] }),
+    foreignKey({ columns: [t.orgId, t.nodeId], foreignColumns: [summaryNode.orgId, summaryNode.id] }).onDelete(
+      "cascade",
+    ),
+    foreignKey({ columns: [t.orgId, t.documentId], foreignColumns: [document.orgId, document.id] }).onDelete(
+      "cascade",
+    ),
+    index("summary_node_document_doc_idx").on(t.documentId),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// Modelli: rotte per organizzazione e tracciamento delle chiamate
+// ---------------------------------------------------------------------------
+
+/** Rotta personalizzata di un compito per un'organizzazione; senza riga vale la configurazione. */
+export const modelRoute = pgTable(
+  "model_route",
+  {
+    orgId: orgId().references(() => organization.id, { onDelete: "cascade" }),
+    task: text("task").notNull(),
+    /** ModelRoute: provider, model, params, fallback, pricing. */
+    route: jsonb("route").$type<Record<string, unknown>>().notNull(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.task] })],
+);
+
+/** Una riga per chiamata a un modello: compito, fornitore, modello, token, costo. Solo inserimento e lettura. */
+export const modelCall = pgTable(
+  "model_call",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    orgId: orgId().references(() => organization.id, { onDelete: "cascade" }),
+    task: text("task").notNull(),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    inputTokens: integer("input_tokens").notNull(),
+    outputTokens: integer("output_tokens").notNull(),
+    costUsd: numeric("cost_usd", { precision: 14, scale: 8, mode: "number" }).notNull(),
+    durationMs: integer("duration_ms").notNull(),
+    ok: boolean("ok").notNull(),
+    error: text("error"),
+    subject: text("subject"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("model_call_org_time_idx").on(t.orgId, t.createdAt)],
+);
+
 // ---------------------------------------------------------------------------
 // Permessi
 // ---------------------------------------------------------------------------
@@ -468,4 +621,9 @@ export const TENANT_TABLES = [
   "acl_entry",
   "effective_read",
   "audit_log",
+  "concept_proposal",
+  "summary_node",
+  "summary_node_document",
+  "model_route",
+  "model_call",
 ] as const;

@@ -3,6 +3,9 @@ import { inject } from "vitest";
 import { createDb, withOrg, type Db, type Tx } from "../src/client.ts";
 import { appUser, document, folder, groupMember, organization, space, userGroup } from "../src/schema.ts";
 
+/** Dimensioni degli embedding nei test: global-setup crea l'indice HNSW per queste. */
+export const TEST_EMBEDDING_DIMENSIONS = 16;
+
 /** Connessione con il ruolo applicativo, soggetta alla row-level security. */
 export function appDb() {
   return createDb(inject("appUrl"));
