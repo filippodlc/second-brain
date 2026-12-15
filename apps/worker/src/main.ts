@@ -1,5 +1,8 @@
 import { PgBoss } from "pg-boss";
 import { createDb } from "@sb/db";
+import { createBossQueue } from "@sb/queue";
+import { createIndexingDeps } from "./deps.ts";
+import { handleIndexDocument, handleSummarizeFolder } from "./indexing.ts";
 import { handleRefreshPermissions, QUEUES } from "./jobs.ts";
 
 const appUrl = process.env.APP_DATABASE_URL;
@@ -13,11 +16,27 @@ boss.on("error", (err) => console.error("pg-boss", err));
 
 await boss.start();
 await boss.createQueue(QUEUES.refreshPermissions);
+const queue = await createBossQueue(boss, { debounceSeconds: Number(process.env.INDEX_DEBOUNCE_SECONDS ?? 120) });
+const deps = createIndexingDeps(db, queue);
+
+// documenti in parallelo: più processi worker, e più job per processo
+const localConcurrency = Number(process.env.WORKER_DOCUMENT_CONCURRENCY ?? 2);
+
 await boss.work(QUEUES.refreshPermissions, async (jobs) => {
   for (const job of jobs) {
     const res = await handleRefreshPermissions(db, job.data);
     console.log(`permessi ricalcolati (${res.rows} righe) per il job ${job.id}`);
   }
+});
+await boss.work(QUEUES.indexDocument, { localConcurrency }, async ([job]) => {
+  const res = await handleIndexDocument(deps, job!.data);
+  console.log(`document.index ${job!.id}:`, JSON.stringify(res));
+  return res;
+});
+await boss.work(QUEUES.summarizeFolder, { localConcurrency }, async ([job]) => {
+  const res = await handleSummarizeFolder(deps, job!.data);
+  console.log(`folder.summarize ${job!.id}:`, JSON.stringify(res));
+  return res;
 });
 console.log("worker avviato");
 

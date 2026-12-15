@@ -1,5 +1,6 @@
 import pg from "pg";
 import type { TestProject } from "vitest/node";
+import { ensureEmbeddingIndex } from "../src/embedding-index.ts";
 import { runMigrations } from "../src/migrate.ts";
 
 /**
@@ -37,6 +38,8 @@ export default async function setup(project: TestProject) {
 
   const ownerUrl = withDatabase(ADMIN_URL, DB_NAME);
   await runMigrations(ownerUrl);
+  // stesse dimensioni di TEST_EMBEDDING_DIMENSIONS in helpers.ts
+  await ensureEmbeddingIndex(ownerUrl, 16);
 
   const owner = new pg.Client({ connectionString: ownerUrl });
   await owner.connect();

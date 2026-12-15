@@ -1,5 +1,8 @@
 import { serve } from "@hono/node-server";
+import { PgBoss } from "pg-boss";
 import { createDb } from "@sb/db";
+import { createBossQueue } from "@sb/queue";
+import { createStorageFromEnv } from "@sb/storage";
 import { createApp, devHeaderAuth, type Authenticate } from "./app.ts";
 
 const url = process.env.APP_DATABASE_URL;
@@ -10,6 +13,23 @@ const authenticate: Authenticate = authMode === "dev-headers" ? devHeaderAuth : 
 if (authMode === "dev-headers") console.warn("AUTH_MODE=dev-headers: autenticazione di sviluppo, non usarla in produzione");
 
 const { db } = createDb(url);
+
+// caricamento dei documenti: storage dei file e coda verso il worker
+let uploads: Pick<Parameters<typeof createApp>[0], "storage" | "queue"> = {};
+const queueUrl = process.env.QUEUE_DATABASE_URL ?? process.env.DATABASE_URL;
+if (process.env.STORAGE_DIR && queueUrl) {
+  const boss = new PgBoss(queueUrl);
+  boss.on("error", (err) => console.error("pg-boss", err));
+  await boss.start();
+  const queue = await createBossQueue(boss, { debounceSeconds: Number(process.env.INDEX_DEBOUNCE_SECONDS ?? 120) });
+  uploads = { storage: createStorageFromEnv(), queue };
+} else {
+  console.warn("STORAGE_DIR o DATABASE_URL non impostate: caricamento dei documenti disattivato");
+}
+
 const port = Number(process.env.API_PORT ?? 3001);
-serve({ fetch: createApp({ db, authenticate }).fetch, port });
+serve({
+  fetch: createApp({ db, authenticate, ...uploads, maxUploadBytes: Number(process.env.MAX_UPLOAD_BYTES ?? 50 * 1024 * 1024) }).fetch,
+  port,
+});
 console.log(`API in ascolto su :${port}`);

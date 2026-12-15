@@ -1,10 +1,7 @@
 import { z } from "zod";
 import { refreshEffectiveRead, withOrg, type Db } from "@sb/db";
 
-/** Nomi delle code. Le fasi successive aggiungeranno ingest, parsing, riassunti e fact checking. */
-export const QUEUES = {
-  refreshPermissions: "permissions.refresh",
-} as const;
+export { QUEUES } from "@sb/queue";
 
 export const refreshPermissionsSchema = z.object({
   orgId: z.uuid(),

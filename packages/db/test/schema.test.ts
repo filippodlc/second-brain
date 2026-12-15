@@ -1,8 +1,9 @@
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withOrg } from "../src/client.ts";
-import { aclEntry, chunk, EMBEDDING_DIMENSIONS, folder } from "../src/schema.ts";
-import { addDocument, addFolder, addSpace, addUser, appDb, createOrg, pgErrorOf } from "./helpers.ts";
+import { embeddingDistance, embeddingFilter } from "../src/embedding-index.ts";
+import { aclEntry, chunk, folder } from "../src/schema.ts";
+import { addDocument, addFolder, addSpace, addUser, appDb, createOrg, pgErrorOf, TEST_EMBEDDING_DIMENSIONS } from "./helpers.ts";
 
 const { db, pool } = appDb();
 afterAll(() => pool.end());
@@ -13,7 +14,7 @@ beforeAll(async () => {
 });
 
 function unitVector(i: number) {
-  const v = new Array<number>(EMBEDDING_DIMENSIONS).fill(0);
+  const v = new Array<number>(TEST_EMBEDDING_DIMENSIONS).fill(0);
   v[i] = 1;
   return v;
 }
@@ -77,22 +78,31 @@ describe("vincoli dello schema", () => {
       const s = await addSpace(tx, orgId, "s6");
       const d = await addDocument(tx, orgId, s.id, "manuale.pdf");
       await tx.insert(chunk).values([
-        { orgId, documentId: d.id, ordinal: 0, content: "Le fatture vengono emesse a fine mese", embedding: unitVector(0) },
-        { orgId, documentId: d.id, ordinal: 1, content: "Il rinnovo dei contratti è annuale", embedding: unitVector(1) },
+        { orgId, documentId: d.id, ordinal: 0, content: "Le fatture vengono emesse a fine mese", contentHash: "a", embedding: unitVector(0) },
+        { orgId, documentId: d.id, ordinal: 1, content: "Il rinnovo dei contratti è annuale", contentHash: "b", embedding: unitVector(1) },
+        // embedding di un altro modello con altre dimensioni: escluso dal filtro
+        { orgId, documentId: d.id, ordinal: 2, content: "Altro modello", contentHash: "c", embedding: [1, 0, 0] },
       ]);
       const fts = await tx
         .select({ ordinal: chunk.ordinal })
         .from(chunk)
         .where(sql`${chunk.tsv} @@ plainto_tsquery('italian', 'fattura')`);
-      const query = `[${unitVector(1).join(",")}]`;
       const nearest = await tx
         .select({ ordinal: chunk.ordinal })
         .from(chunk)
-        .orderBy(sql`${chunk.embedding} <=> ${query}::vector`)
+        .where(embeddingFilter(TEST_EMBEDDING_DIMENSIONS))
+        .orderBy(embeddingDistance(TEST_EMBEDDING_DIMENSIONS, unitVector(1)))
         .limit(1);
-      return { fts, nearest };
+      // con la scansione sequenziale disattivata, il piano deve usare l'indice HNSW parziale
+      await tx.execute(sql`set local enable_seqscan = off`);
+      const plan = await tx.execute<{ "QUERY PLAN": string }>(
+        sql`explain select id from ${chunk} where ${embeddingFilter(TEST_EMBEDDING_DIMENSIONS)}
+            order by ${embeddingDistance(TEST_EMBEDDING_DIMENSIONS, unitVector(1))} limit 1`,
+      );
+      return { fts, nearest, plan: plan.rows.map((r) => r["QUERY PLAN"]).join("\n") };
     });
     expect(results.fts).toEqual([{ ordinal: 0 }]);
     expect(results.nearest).toEqual([{ ordinal: 1 }]);
+    expect(results.plan).toContain(`chunk_embedding_${TEST_EMBEDDING_DIMENSIONS}_idx`);
   });
 });

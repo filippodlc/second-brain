@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { createDb } from "./client.ts";
+import { ensureEmbeddingIndex } from "./embedding-index.ts";
 
 export const MIGRATIONS_FOLDER = fileURLToPath(new URL("../migrations", import.meta.url));
 
@@ -19,4 +20,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!url) throw new Error("DATABASE_URL non impostata");
   await runMigrations(url);
   console.log("migrazioni applicate");
+  if (process.env.EMBEDDING_DIMENSIONS) {
+    const dims = Number(process.env.EMBEDDING_DIMENSIONS);
+    await ensureEmbeddingIndex(url, dims);
+    console.log(`indice HNSW per embedding a ${dims} dimensioni pronto`);
+  }
 }

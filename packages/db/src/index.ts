@@ -4,3 +4,7 @@ export * from "./repo/permissions.ts";
 export * from "./repo/concepts.ts";
 export * from "./repo/audit.ts";
 export { runMigrations, MIGRATIONS_FOLDER } from "./migrate.ts";
+export * from "./embedding-index.ts";
+export * from "./repo/documents.ts";
+export * from "./repo/indexing.ts";
+export * from "./repo/models.ts";
