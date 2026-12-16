@@ -4,6 +4,7 @@ import type { OkfFrontmatter, OkfStamp, SbLocator, VerificationStatus } from "@s
 import { currentOrgId, type Tx } from "../client.ts";
 import { chunk, claimCheck, concept, conceptSource, conceptVersion, document, effectiveRead } from "../schema.ts";
 import { audit } from "./audit.ts";
+import { appendChangeLog } from "./notifications.ts";
 import { loadOrgSnapshot } from "./permissions.ts";
 import { isVerified } from "./search.ts";
 
@@ -206,6 +207,16 @@ export async function saveClaimChecks(
     );
   }
   const summary = await applyVerification(tx, c.id, input.version);
+  await appendChangeLog(tx, {
+    spaceId: c.spaceId,
+    conceptId: c.id,
+    conceptPath: c.path,
+    action: "verificato",
+    actor: FACTCHECK_ACTOR,
+    summary: `versione ${input.version}: ${summary.claims} affermazioni, ${
+      summary.verified ? "tutte confermate" : summary.demoted ? "citazioni rifiutate, torna draft" : "verifica incompleta"
+    }`,
+  });
   await audit(tx, {
     actor: FACTCHECK_ACTOR,
     action: "concept.factchecked",

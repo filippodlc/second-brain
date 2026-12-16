@@ -17,6 +17,10 @@ export const MODEL_TASKS = [
   "chat_answer",
   /** Risposta in chat a una domanda semplice, con un modello economico. */
   "chat_answer_fast",
+  /** Chat: riscrive l'ultima domanda di una conversazione come domanda autonoma, per la ricerca. */
+  "chat_condense",
+  /** Correzioni dalla chat: nuova versione proposta di un concept a partire dalla segnalazione dell'utente. */
+  "correction_proposal",
   /** Fact checking: giudice LLM di una coppia affermazione-passaggio. */
   "citation_judge",
   /** Fact checking: secondo parere indipendente (altro modello e altro prompt). */

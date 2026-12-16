@@ -9,20 +9,22 @@ multi-tenancy con row-level security, concept OKF versionati e permessi), la **f
 concept OKF generati e interfaccia unica verso i modelli) e la **fase 3, ricerca e fact checking**: ricerca
 ibrida filtrata per permessi, risposte con citazioni, fact checking delle citazioni con decision model, pre-filtro
 con un modello decisionale e giudice LLM, coda di revisione umana, smistamento delle domande per modello e suite
-di valutazione per il cambio modello.
+di valutazione per il cambio modello. La **fase 4, uso quotidiano**, aggiunge chat con conversazioni salvate,
+correzioni della knowledge base dalla chat, versioni con controllo dei conflitti, revisione periodica dei concept
+scaduti, notifiche in tempo reale a chi segue uno space, log.md, server MCP per gli agenti e interfaccia web.
 
 ## Struttura
 
 | Percorso | Contenuto |
 | --- | --- |
-| `apps/web` | Interfaccia Next.js (per ora solo la pagina iniziale) |
-| `apps/api` | API Hono: documenti, concept, index.md, ricerca, domande, esiti del fact checking e revisione, tutto filtrato per permessi |
-| `apps/worker` | Worker pg-boss (`permissions.refresh`, `document.index`, `folder.summarize`, `concept.verify`) e suite di valutazione (`pnpm eval`) |
+| `apps/web` | Interfaccia Next.js: chat con citazioni e correzioni, coda di revisione, concept con versioni ed editor, space seguiti e log.md, notifiche in tempo reale |
+| `apps/api` | API Hono: documenti, concept, index.md, ricerca, domande, fact checking e revisione, conversazioni, correzioni, notifiche (SSE) e server MCP (`/mcp`), tutto filtrato per permessi |
+| `apps/worker` | Worker pg-boss (`permissions.refresh`, `document.index`, `folder.summarize`, `concept.verify`, `concepts.stale_scan`) e suite di valutazione (`pnpm eval`) |
 | `packages/shared` | Schemi Zod condivisi: frontmatter OKF, livelli di permesso, stati di verifica |
 | `packages/permissions` | Valutazione delle ACL, senza dipendenze dal database |
 | `packages/db` | Schema Drizzle, migrazioni, row-level security e funzioni di accesso ai dati |
 | `packages/models` | Interfaccia unica verso i modelli: rotte per compito, riserva, limiti per tenant, costi, modelli decisionali |
-| `packages/answering` | Ricerca ibrida (fusione RRF), smistamento, risposte con citazioni, fact checking, prompt del giudice di valutazione |
+| `packages/answering` | Ricerca ibrida (fusione RRF), smistamento, risposte con citazioni, fact checking, prompt del giudice di valutazione, turni di chat e proposte di correzione |
 | `packages/indexing` | Estrazione del testo, chunking, prompt, map-reduce dei riassunti, concept OKF e index.md |
 | `packages/storage` | Archivio dei file originali (cartella locale; GCS e S3 da aggiungere) |
 | `packages/queue` | Nomi e payload dei job, code pg-boss con deduplica e debounce |
@@ -42,7 +44,9 @@ pnpm db:migrate
 psql "$DATABASE_URL" -c "CREATE ROLE sb_app_login LOGIN PASSWORD 'cambiami' IN ROLE sb_app"
 ```
 
-Poi `pnpm dev:api`, `pnpm dev:worker`, `pnpm dev:web`. Con `MODELS_FAKE=1` (default di `.env.example`)
+Poi `pnpm dev:api`, `pnpm dev:worker`, `pnpm dev:web` (interfaccia su http://localhost:3000, che parla con l'API
+indicata da `API_URL`, default http://localhost:3001). Con `AUTH_MODE=dev-headers` sull'API, la pagina `/accesso`
+dell'interfaccia chiede organizzazione e utente. Con `MODELS_FAKE=1` (default di `.env.example`)
 l'indicizzazione gira con un fornitore finto e deterministico, senza chiavi.
 
 Per i modelli reali servono `ANTHROPIC_API_KEY` e un servizio di embedding compatibile OpenAI
@@ -70,6 +74,9 @@ con un ruolo senza privilegi, così verificano davvero la row-level security.
 - **Concept OKF**: `concept` con versione corrente, `concept_version` con frontmatter e corpo,
   `concept_source` con una riga per ogni `sources[].id` (documento o nota firmata), hash del documento
   letto e stato di verifica; `concept_link` per i link markdown.
+- **Uso quotidiano**: `conversation` e `chat_message` (private per utente), `concept_correction`, `space_follow`,
+  `notification`, `change_log` (log.md, solo inserimento e lettura), `answer_test_case`; `concept.stale_since`;
+  `org_directory` (solo gli id delle organizzazioni, per i job pianificati).
 - **Permessi**: `acl_entry` (utente o gruppo; space, cartella o documento; read, write, admin; allow o deny),
   `effective_read` materializzata, `audit_log` (il ruolo applicativo può solo inserire e leggere).
 
@@ -234,13 +241,132 @@ dimensioni, `EMBEDDING_DIMENSIONS` dice quali produce il modello scelto (il gate
 l'indice HNSW è parziale per quelle dimensioni (`ensureEmbeddingIndex`). Per la ricerca usare
 `embeddingDistance(dims, vettore)` con `embeddingFilter(dims)`, così PostgreSQL usa l'indice.
 
-## Fuori dalle fasi 1, 2 e 3, per ora
+## Uso quotidiano (fase 4)
+
+### Chat con risposte citate
+
+```
+POST /v1/conversations { title?, spaceIds? }        GET /v1/conversations      GET|PATCH|DELETE /v1/conversations/:id
+POST /v1/conversations/:id/messages { content }      domanda e risposta citata, salvate
+POST /v1/messages/:id/feedback { rating: up | down | null, note? }
+```
+
+- Le conversazioni sono private: un altro utente della stessa organizzazione riceve 404.
+- Con una conversazione avviata, il modello economico (compito `chat_condense`, Haiku 5.5) riscrive la domanda in
+  modo autonomo ("e per i dirigenti?") prima della ricerca; se fallisce si usa la domanda così com'è. Ricerca,
+  smistamento e risposta sono quelli della fase 3, con i permessi dell'utente e gli space della conversazione.
+- Una risposta salvata che cita documenti che l'utente non può più leggere non si mostra più (né all'utente né al
+  modello come contesto delle domande successive): il testo deriva da quei documenti.
+
+### Correzioni dalla chat
+
+```
+POST /v1/corrections { messageId? | conceptId?, comment, source }   proposta, mostrata come differenza
+     source: { type: "document", documentId } | { type: "note" } | { type: "superseded", documentId }
+POST /v1/corrections/:id/submit                      conferma di chi l'ha proposta
+GET  /v1/corrections?scope=mine|review               le mie, o la coda dei responsabili
+GET  /v1/corrections/:id                             versione di partenza e proposta affiancate, con differenza
+POST /v1/corrections/:id/decision { decision: approve | reject, note? }
+```
+
+Il modello (compito `correction_proposal`, Sonnet 5.5) prepara la nuova versione del concept usato nella risposta;
+non scrive nulla da solo. La fonte è obbligatoria:
+
+- **documento più recente**, già caricato e indicizzato, che l'utente legge: si citano i suoi passaggi più vicini
+  alla segnalazione (se nessuno è pertinente, 422);
+- **nota**: la dichiarazione dell'utente diventa una fonte di tipo nota firmata (`human:<id>`, con data), mostrata in
+  modo distinto e sempre in revisione nel fact checking finché un revisore non la conferma;
+- **documento superato**: come una nota, e alla pubblicazione chi può aggiornare il documento riceve la richiesta di
+  caricarne la nuova versione.
+
+Le note che il modello inventa si tolgono; una proposta che non cita la nuova fonte, o non cambia nulla, è rifiutata.
+Tutte le fonti precedenti restano nel frontmatter (la visibilità del concept dipende da quelle). Le frasi tolte o
+cambiate che citavano documenti ancora validi (esistono, stesso hash) sono **conflitti**.
+
+Pubblicazione: chi ha write sul concept conferma e la versione si pubblica, salvo una nota che contraddice documenti
+validi; in quel caso, e sempre per chi ha solo read, la proposta va nella coda dei responsabili (write sul concept)
+con le due versioni affiancate, e chi l'ha proposta non può approvarla da solo (salvo owner e admin). La
+pubblicazione usa il controllo ottimistico: se il concept è cambiato nel frattempo la correzione diventa
+`superseded` e va rifatta (409). La nuova versione è marcata come corretta a mano (`human_edited`: le
+rigenerazioni proporranno differenze), perde `verified` e passa dal job `concept.verify`; nascono una riga di log.md,
+le notifiche e un caso del set "Risposte" (`GET /v1/eval-cases`, solo owner e admin, nel formato di
+`evals/suite.json`). I documenti originali non si modificano mai dalla chat.
+
+### Versioni e modifica manuale
+
+```
+PUT /v1/concepts/:id { expectedVersion, body, title?, description?, changeNote? }   409 se la versione è cambiata
+GET /v1/concepts/:id/versions        GET /v1/concepts/:id/versions/:n        GET /v1/concepts/:id/diff?from=&to=
+```
+
+Serve write sul concept; il corpo può citare solo fonti esistenti. Una versione precedente si mostra solo a chi legge
+anche tutti i documenti che citava.
+
+### Revisione periodica dei concept scaduti
+
+Il job `concepts.stale_scan` è pianificato con pg-boss (`STALE_SCAN_CRON`, default ogni giorno alle 6,
+`STALE_SCAN_TZ` default Europe/Rome): si divide per organizzazione e segna con `stale_since` i concept non
+deprecati la cui scadenza è passata. La scadenza è `stale_after` del frontmatter, oppure, con `CONCEPT_STALE_DAYS`,
+la data di generazione più quei giorni. I responsabili (vedono il concept e hanno write) ricevono una notifica una
+volta sola e la riga va in log.md.
+
+```
+GET  /v1/stale                                               concept scaduti che posso rivedere
+POST /v1/concepts/:id/confirm { expectedVersion, staleAfter? | days?, note? }   ancora valido: nuova scadenza
+POST /v1/concepts/:id/deprecate { expectedVersion, supersededBy?, note? }
+```
+
+La riconferma non crea una nuova versione (il contenuto non cambia e la verifica resta valida): aggiorna
+`stale_after` della versione corrente, come il fact checking fa con `verified` e `status`. Una nuova versione
+riparte con la propria scadenza.
+
+### Space seguiti, notifiche e log.md
+
+```
+GET /v1/spaces                         space leggibili, con canWrite e following
+PUT|DELETE /v1/spaces/:id/follow
+GET /v1/notifications?unread=1         POST /v1/notifications/read { ids? }
+GET /v1/events                         stream SSE: "unread" all'apertura, poi "notification"
+GET /v1/spaces/:id/log?format=md       log.md dello space
+```
+
+Una notifica si crea solo per chi vede la risorsa (per i concept: legge tutte le fonti), così il titolo non fa
+trapelare contenuti riservati. Tipi: `concept.corrected`, `concept.edited`, `concept.deprecated` (a chi segue lo
+space), `correction.review_requested`, `concept.stale` (ai responsabili), `correction.published`,
+`correction.rejected` (a chi ha proposto), `document.update_requested`.
+
+Tempo reale: un trigger su `notification` fa `pg_notify('sb_notification')` con solo organizzazione e utente; ogni
+processo API tiene una connessione in LISTEN (`NotificationHub`) e sveglia gli stream SSE di quell'utente, che
+rileggono le notifiche con `withOrg`, quindi passando dalla row-level security. Senza LISTEN gli stream
+interrogano il database a intervalli.
+
+log.md (tabella `change_log`): creazioni, aggiornamenti, proposte e deprecazioni dall'indicizzazione, verifiche,
+correzioni, modifiche manuali, scadenze e riconferme. Ogni utente vede solo le righe dei concept che vede.
+
+### Server MCP per gli agenti
+
+`POST /mcp` (Streamable HTTP senza sessione, risposte JSON), con la stessa autenticazione dell'API e i permessi
+dell'utente che chiama. Strumenti in sola lettura: `list_spaces`, `read_index`, `list_concepts`, `read_concept`
+(file OKF con frontmatter), `read_log`, `search`, `ask`. Le modifiche passano dalla chat e dalla revisione, dove
+serve la conferma di una persona.
+
+### Interfaccia web
+
+Next.js (`apps/web`), con un proxy (`/api/sb/...`) che aggiunge l'identità della sessione alle chiamate all'API:
+chat con citazioni, valutazione e pannello di correzione; revisione (correzioni affiancate, citazioni incerte,
+concept scaduti); pagina del concept con badge di affidabilità, fonti (le note firmate sono distinte), versioni,
+differenze ed editor; space con segui e log.md; campanella delle notifiche aggiornata via SSE. L'accesso è quello
+di sviluppo (`/accesso`) finché non arriva il login SSO.
+
+## Fuori dalle fasi 1-4, per ora
 
 - Login SSO OIDC e sincronizzazione SCIM: l'API ha solo un'autenticazione di sviluppo via header
   (`AUTH_MODE=dev-headers`), da non usare in produzione.
 - Adattatori GCS e S3 per lo storage, export del bundle OKF (le funzioni di rendering di concept e index.md ci sono).
 - Riscrittura automatica delle frasi rifiutate dal fact checking (oggi il concept torna draft e l'evento va
-  nell'audit), correzioni dalla chat, cache delle risposte, reranker.
+  nell'audit), cache delle risposte, reranker.
+- Interfaccia per accettare le proposte di differenza dell'indicizzazione (`concept_proposal`), caricamento dei
+  documenti dall'interfaccia web, risposte in streaming.
 - Esecuzione shadow e rilascio graduale dei modelli candidati (oggi c'è la suite offline con le soglie).
 - Adattatori Gemini e Bedrock, Batch API per l'indicizzazione iniziale.
 - Rigenerazione degli index.md quando cambiano le ACL (oggi restano corretti per visibilità, ma si aggiornano

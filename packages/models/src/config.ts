@@ -104,6 +104,8 @@ export function loadModelConfig(env: Env = process.env): ModelConfig {
       folder_index: sonnet,
       chat_answer: { ...sonnet, params: { maxTokens: 8_000, effort: "low" } },
       chat_answer_fast: { ...haiku, fallback: { provider: "anthropic", model: "claude-sonnet-5-5" } },
+      chat_condense: { ...haiku, params: { maxTokens: 1_000 } },
+      correction_proposal: sonnet,
       citation_judge: { ...sonnet, params: { maxTokens: 4_000, effort: "low" } },
       // secondo parere: altro modello e altro prompt
       citation_second_opinion: opus,

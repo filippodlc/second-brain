@@ -23,6 +23,9 @@ import {
 } from "@sb/db";
 import type { JobQueue } from "@sb/queue";
 import { contentHash, documentStorageKey, type BlobStorage } from "@sb/storage";
+import { registerDailyRoutes } from "./daily.ts";
+import { handleMcpRequest } from "./mcp.ts";
+import type { NotificationHub } from "./realtime.ts";
 
 export interface Principal {
   orgId: string;
@@ -52,13 +55,17 @@ export interface AppDeps {
   authenticate: Authenticate;
   /** Necessari per il caricamento dei documenti; senza, l'endpoint risponde 503. */
   storage?: BlobStorage;
-  queue?: Pick<JobQueue, "indexDocument">;
+  queue?: Pick<JobQueue, "indexDocument"> & Partial<Pick<JobQueue, "verifyConcept">>;
   /** Dimensione massima di un file caricato, in byte. */
   maxUploadBytes?: number;
   /** Necessario per ricerca e risposte; senza, quegli endpoint rispondono 503. */
   gateway?: ModelGateway;
   /** Soglia del modello decisionale per mandare una domanda al modello capace (default 0,5). */
   synthesisThreshold?: number;
+  /** Aggiornamenti in tempo reale delle notifiche (LISTEN/NOTIFY); senza, lo stream SSE interroga a intervalli. */
+  hub?: NotificationHub;
+  /** Intervallo di polling dello stream SSE senza hub, in millisecondi. */
+  ssePollMs?: number;
 }
 
 const askSchema = z.object({
@@ -317,7 +324,37 @@ export function createApp(deps: AppDeps) {
     return c.json({ outcome: res.outcome, concept: res.summary });
   });
 
+  registerDailyRoutes(v1, {
+    db,
+    gateway: deps.gateway,
+    synthesisThreshold: deps.synthesisThreshold,
+    queue: deps.queue,
+    hub: deps.hub,
+    ssePollMs: deps.ssePollMs,
+  });
+
   app.route("/v1", v1);
+
+  /**
+   * Server MCP (Streamable HTTP, senza sessione) per gli agenti: stessa autenticazione dell'API e permessi
+   * dell'utente che chiama.
+   */
+  app.all("/mcp", async (c) => {
+    const principal = await authenticate(c.req.raw);
+    const active =
+      principal &&
+      (await withOrg(db, principal.orgId, (tx) =>
+        tx
+          .select({ id: schema.appUser.id })
+          .from(schema.appUser)
+          .where(and(eq(schema.appUser.id, principal.userId), eq(schema.appUser.active, true))),
+      ));
+    if (!principal || !active?.length) {
+      return c.json({ jsonrpc: "2.0", error: { code: -32001, message: "non autenticato" }, id: null }, 401);
+    }
+    if (c.req.method !== "POST") return c.json({ jsonrpc: "2.0", error: { code: -32000, message: "metodo non consentito" }, id: null }, 405);
+    return handleMcpRequest({ db, gateway: deps.gateway, synthesisThreshold: deps.synthesisThreshold }, principal, c.req.raw);
+  });
 
   app.onError((err, c) => {
     if (err instanceof HTTPException) return c.json({ error: err.message }, err.status);

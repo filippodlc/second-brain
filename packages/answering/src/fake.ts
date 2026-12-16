@@ -68,8 +68,53 @@ function fakeEvalJudge(prompt: string) {
   };
 }
 
+/** Riscrittura finta: una domanda corta eredita le parole della domanda precedente. */
+function fakeCondense(prompt: string) {
+  const question = tag(prompt, "domanda").trim();
+  const previous = [...prompt.matchAll(/<utente>\n([\s\S]*?)\n<\/utente>/g)].map((m) => m[1]!).pop();
+  if (!previous || contentTokens(question).length >= 4) return { question };
+  return { question: `${previous.replace(/[?.!\s]+$/, "")}: ${question}` };
+}
+
+/**
+ * Correzione finta: sostituisce la frase del concept più vicina alla segnalazione. Con un documento come fonte
+ * usa la frase del passaggio più vicina alla segnalazione; con una nota, il testo della segnalazione.
+ */
+function fakeCorrection(prompt: string) {
+  const body = tag(prompt, "concetto");
+  const comment = tag(prompt, "segnalazione").trim();
+  const passages = [...prompt.matchAll(/<passaggio id="([^"]+)"[^>]*>\n([\s\S]*?)\n<\/passaggio>/g)].map((m) => ({ id: m[1]!, text: m[2]! }));
+  const note = prompt.match(/<nuova_fonte tipo="nota" id="([^"]+)"/)?.[1];
+  let replacement: string;
+  if (passages.length) {
+    const best = passages.map((p) => ({ p, s: bestSentence(p.text, comment) })).map((x) => ({ ...x, c: tokenCoverage(comment, x.s) })).sort((a, b) => b.c - a.c)[0]!;
+    if (best.c < 0.2) return { applicable: false, body, summary: "i passaggi non parlano della segnalazione" };
+    replacement = `${best.s.replace(/\s*$/, "")} [^${best.p.id}]`;
+  } else {
+    replacement = `${comment.replace(/\s*$/, "").replace(/([^.!?])$/, "$1.")} [^${note}]`;
+  }
+  const lines = body.split("\n");
+  let target = -1;
+  let bestScore = -1;
+  lines.forEach((l, i) => {
+    if (!l.trim() || l.trim().startsWith("#")) return;
+    const score = tokenCoverage(comment, l.replace(/\[\^[^\]]+\]/g, ""));
+    if (score > bestScore) {
+      bestScore = score;
+      target = i;
+    }
+  });
+  if (target >= 0 && bestScore > 0) lines[target] = replacement;
+  else lines.push("", replacement);
+  return { applicable: true, body: lines.join("\n"), summary: `corretto secondo la segnalazione: ${comment.slice(0, 80)}` };
+}
+
 export const fakeAnsweringResponder: FakeJsonResponder = (task, req) => {
   switch (task) {
+    case "chat_condense":
+      return fakeCondense(req.prompt);
+    case "correction_proposal":
+      return fakeCorrection(req.prompt);
     case "chat_answer":
     case "chat_answer_fast":
       return fakeAnswer(req.prompt);
