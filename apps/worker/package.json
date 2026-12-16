@@ -8,7 +8,9 @@
     "start": "tsx src/main.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
-    "eval": "tsx src/evals/cli.ts"
+    "eval": "tsx src/evals/cli.ts",
+    "calibrate": "tsx src/evals/calibrate.ts",
+    "scale": "tsx src/scale/cli.ts"
   },
   "dependencies": {
     "@sb/answering": "workspace:*",

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AnthropicAdapter } from "./adapters/anthropic.ts";
+import { BedrockAdapter } from "./adapters/bedrock.ts";
 import { DecisionsAdapter } from "./adapters/decisions.ts";
 import { FakeAdapter, type FakeDecisionResponder, type FakeJsonResponder } from "./adapters/fake.ts";
 import { OpenAICompatibleAdapter } from "./adapters/openai-compatible.ts";
@@ -24,24 +25,41 @@ const targetSchema = z.object({
   pricing: z.object({ inputPerMTok: z.number().nonnegative(), outputPerMTok: z.number().nonnegative() }).optional(),
 });
 
+const paramsSchema = z
+  .object({
+    maxTokens: z.number().int().positive().optional(),
+    effort: z.enum(EFFORT_LEVELS).optional(),
+  })
+  .optional();
+
 export const modelRouteSchema = targetSchema.extend({
-  params: z
-    .object({
-      maxTokens: z.number().int().positive().optional(),
-      effort: z.enum(EFFORT_LEVELS).optional(),
-    })
-    .optional(),
+  params: paramsSchema,
   fallback: targetSchema.optional(),
+  /** Rilascio graduale: percentuale di utenti (0-100) servita dal candidato. */
+  candidate: targetSchema.extend({ params: paramsSchema, percent: z.number().min(0).max(100) }).optional(),
+  /** Esecuzione shadow: quota (0-1) delle chiamate ripetute in background dal candidato. */
+  shadow: targetSchema.extend({ params: paramsSchema, rate: z.number().min(0).max(1) }).optional(),
 });
+
+/**
+ * Fornitori aggiuntivi con un nome proprio (MODEL_PROVIDERS), per provare più modelli di terze parti insieme:
+ * per esempio Gemini e DeepSeek su due servizi compatibili OpenAI diversi, o Bedrock in due regioni.
+ * Le chiavi non stanno nel JSON: si indica il nome della variabile d'ambiente che le contiene.
+ */
+export const providerConfigSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("openai-compatible"), baseURL: z.url(), apiKeyEnv: z.string().optional(), sendDimensions: z.boolean().optional() }),
+  z.object({ type: z.literal("anthropic"), baseURL: z.url().optional(), apiKeyEnv: z.string().optional() }),
+  z.object({ type: z.literal("bedrock"), region: z.string().min(1) }),
+]);
+export const providersSchema = z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), providerConfigSchema);
+export type ProviderConfig = z.infer<typeof providerConfigSchema>;
 
 export const routeOverridesSchema = z.partialRecord(z.enum(MODEL_TASKS), modelRouteSchema);
 
-function withPricing(route: ModelRoute): ModelRoute {
-  const pricing = route.pricing ?? KNOWN_PRICING[route.model];
-  const fallback = route.fallback
-    ? { ...route.fallback, pricing: route.fallback.pricing ?? KNOWN_PRICING[route.fallback.model] }
-    : undefined;
-  return { ...route, pricing, fallback };
+export function withPricing(route: ModelRoute): ModelRoute {
+  const price = <T extends { model: string; pricing?: ModelRoute["pricing"] }>(t: T | undefined): T | undefined =>
+    t ? { ...t, pricing: t.pricing ?? KNOWN_PRICING[t.model] } : undefined;
+  return { ...route, pricing: route.pricing ?? KNOWN_PRICING[route.model], fallback: price(route.fallback), candidate: price(route.candidate), shadow: price(route.shadow) };
 }
 
 export interface ModelConfig {
@@ -106,6 +124,7 @@ export function loadModelConfig(env: Env = process.env): ModelConfig {
       chat_answer_fast: { ...haiku, fallback: { provider: "anthropic", model: "claude-sonnet-5-5" } },
       chat_condense: { ...haiku, params: { maxTokens: 1_000 } },
       correction_proposal: sonnet,
+      folder_split: { ...haiku, params: { maxTokens: 2_000 }, fallback: { provider: "anthropic", model: "claude-sonnet-5-5" } },
       citation_judge: { ...sonnet, params: { maxTokens: 4_000, effort: "low" } },
       // secondo parere: altro modello e altro prompt
       citation_second_opinion: opus,
@@ -130,6 +149,8 @@ export function loadModelConfig(env: Env = process.env): ModelConfig {
  * - embeddings: servizio compatibile OpenAI per gli embedding, EMBEDDING_BASE_URL, EMBEDDING_API_KEY,
  *   EMBEDDING_SEND_DIMENSIONS=0 se il servizio non accetta il parametro dimensions;
  * - decisions: modello decisionale (es. Jev), DECISIONS_URL, DECISIONS_API_KEY;
+ * - bedrock: Amazon Bedrock (Converse API), regione da BEDROCK_REGION o AWS_REGION, credenziali dalla catena AWS;
+ * - i nomi definiti in MODEL_PROVIDERS (vedi providersSchema), che hanno la precedenza;
  * - fake: fornitore finto, con `fakeResponder` per l'output strutturato e `fakeDecider` per le decisioni.
  */
 export function createAdapters(
@@ -139,11 +160,15 @@ export function createAdapters(
 ): ProviderAdapter[] {
   const names = new Set<string>();
   for (const r of Object.values(config.routes)) {
-    names.add(r.provider);
-    if (r.fallback) names.add(r.fallback.provider);
+    for (const t of [r, r.fallback, r.candidate, r.shadow]) if (t) names.add(t.provider);
   }
   names.delete(DISABLED_PROVIDER);
+  const providers = env.MODEL_PROVIDERS ? providersSchema.parse(JSON.parse(env.MODEL_PROVIDERS)) : {};
+  // i fornitori dichiarati si registrano sempre: le rotte per organizzazione (model_route) possono usarli
+  for (const name of Object.keys(providers)) names.add(name);
   return [...names].map((name): ProviderAdapter => {
+    const custom = providers[name];
+    if (custom) return adapterFromConfig(name, custom, env);
     switch (name) {
       case "anthropic":
         return new AnthropicAdapter({ apiKey: env.ANTHROPIC_API_KEY, baseURL: env.ANTHROPIC_BASE_URL });
@@ -161,10 +186,29 @@ export function createAdapters(
         });
       case "decisions":
         return new DecisionsAdapter({ url: env.DECISIONS_URL ?? DEFAULT_DECISIONS_URL, apiKey: env.DECISIONS_API_KEY });
+      case "bedrock":
+        return new BedrockAdapter({ region: env.BEDROCK_REGION ?? env.AWS_REGION });
       case "fake":
         return new FakeAdapter({ respond: options.fakeResponder, decide: options.fakeDecider });
       default:
         throw new Error(`fornitore sconosciuto nelle rotte: ${name}`);
     }
   });
+}
+
+function adapterFromConfig(name: string, c: ProviderConfig, env: Env): ProviderAdapter {
+  const key = (k: string | undefined) => {
+    if (!k) return undefined;
+    const v = env[k];
+    if (!v) throw new Error(`MODEL_PROVIDERS.${name}: variabile ${k} non impostata`);
+    return v;
+  };
+  switch (c.type) {
+    case "openai-compatible":
+      return new OpenAICompatibleAdapter({ name, apiKey: key(c.apiKeyEnv), baseURL: c.baseURL, sendDimensions: c.sendDimensions });
+    case "anthropic":
+      return new AnthropicAdapter({ name, apiKey: key(c.apiKeyEnv), baseURL: c.baseURL });
+    case "bedrock":
+      return new BedrockAdapter({ name, region: c.region });
+  }
 }

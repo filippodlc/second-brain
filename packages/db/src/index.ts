@@ -14,3 +14,5 @@ export * from "./repo/notifications.ts";
 export * from "./repo/chat.ts";
 export * from "./repo/corrections.ts";
 export * from "./repo/lifecycle.ts";
+export * from "./repo/split.ts";
+export * from "./repo/metrics.ts";

@@ -17,10 +17,11 @@ const DEFAULT_MAX_TOKENS = 16_000;
  * verso un altro fornitore.
  */
 export class AnthropicAdapter implements ProviderAdapter {
-  readonly name = "anthropic";
+  readonly name: string;
   readonly #client: Anthropic;
 
-  constructor(options: { apiKey?: string; baseURL?: string; client?: Anthropic } = {}) {
+  constructor(options: { name?: string; apiKey?: string; baseURL?: string; client?: Anthropic } = {}) {
+    this.name = options.name ?? "anthropic";
     this.#client = options.client ?? new Anthropic({ apiKey: options.apiKey, baseURL: options.baseURL });
   }
 

@@ -135,13 +135,20 @@ export async function answerFromPassages(
   if (!passages.length) {
     return { found: false, answer: NOT_FOUND_ANSWER, citations: [], uncitedSentences: 0, droppedMarkers: [], routing, model: "" };
   }
+  // il modello che ha risposto davvero: candidato del rilascio graduale, principale o riserva
+  let model = await gw.modelKey(ctx.orgId, routing.task, ctx);
   const out = await gw.generateJson(
-    ctx,
+    {
+      ...ctx,
+      onCall: (info) => {
+        if (info.task === routing.task) model = `${info.provider}:${info.model}`;
+        ctx.onCall?.(info);
+      },
+    },
     routing.task,
     { system: ANSWER_SYSTEM, prompt: answerPrompt({ question: input.question, passages }) },
     answerSchema,
   );
-  const model = await gw.modelKey(ctx.orgId, routing.task);
   const resolved = resolveAnswerCitations(out.answer, passages);
   // una risposta "trovata" senza nessuna citazione valida non è sostenuta dai documenti
   if (!out.found || resolved.citations.length === 0) {
@@ -181,7 +188,7 @@ export async function ask(
   });
   const answer = await answerFromPassages(
     deps.gateway,
-    { orgId: input.orgId, subject: `ask:${input.userId}` },
+    { orgId: input.orgId, subject: `ask:${input.userId}`, actor: input.userId },
     { question: input.question, passages: search.passages },
     { synthesisThreshold: deps.synthesisThreshold },
   );

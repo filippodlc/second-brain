@@ -54,6 +54,7 @@ serve({
     hub,
     maxUploadBytes: Number(process.env.MAX_UPLOAD_BYTES ?? 50 * 1024 * 1024),
     synthesisThreshold: process.env.ROUTING_SYNTHESIS_THRESHOLD ? Number(process.env.ROUTING_SYNTHESIS_THRESHOLD) : undefined,
+    folderSplitThreshold: Number(process.env.FOLDER_SPLIT_MAX_CHILDREN ?? 200),
   }).fetch,
   port,
 });

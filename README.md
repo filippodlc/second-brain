@@ -12,14 +12,17 @@ con un modello decisionale e giudice LLM, coda di revisione umana, smistamento d
 di valutazione per il cambio modello. La **fase 4, uso quotidiano**, aggiunge chat con conversazioni salvate,
 correzioni della knowledge base dalla chat, versioni con controllo dei conflitti, revisione periodica dei concept
 scaduti, notifiche in tempo reale a chi segue uno space, log.md, server MCP per gli agenti e interfaccia web.
+La **fase 5, scala**, aggiunge misure su qualche migliaio di documenti, taratura delle soglie dai risultati della
+suite, divisione automatica delle cartelle grandi, rilascio graduale ed esecuzione shadow dei modelli candidati,
+fornitori di terze parti con nome (compresi Bedrock e OpenRouter) e un'API di amministrazione per metriche e rotte.
 
 ## Struttura
 
 | Percorso | Contenuto |
 | --- | --- |
 | `apps/web` | Interfaccia Next.js: chat con citazioni e correzioni, coda di revisione, concept con versioni ed editor, space seguiti e log.md, notifiche in tempo reale |
-| `apps/api` | API Hono: documenti, concept, index.md, ricerca, domande, fact checking e revisione, conversazioni, correzioni, notifiche (SSE) e server MCP (`/mcp`), tutto filtrato per permessi |
-| `apps/worker` | Worker pg-boss (`permissions.refresh`, `document.index`, `folder.summarize`, `concept.verify`, `concepts.stale_scan`) e suite di valutazione (`pnpm eval`) |
+| `apps/api` | API Hono: documenti, concept, index.md, ricerca, domande, fact checking e revisione, conversazioni, correzioni, notifiche (SSE), server MCP (`/mcp`) e amministrazione (`/v1/admin`), tutto filtrato per permessi |
+| `apps/worker` | Worker pg-boss (`permissions.refresh`, `document.index`, `folder.summarize`, `folder.split`, `concept.verify`, `concepts.stale_scan`, `models.shadow_compare`), suite di valutazione (`pnpm eval`), taratura (`pnpm calibrate`) e misure di scala (`pnpm scale`) |
 | `packages/shared` | Schemi Zod condivisi: frontmatter OKF, livelli di permesso, stati di verifica |
 | `packages/permissions` | Valutazione delle ACL, senza dipendenze dal database |
 | `packages/db` | Schema Drizzle, migrazioni, row-level security e funzioni di accesso ai dati |
@@ -233,7 +236,7 @@ nessun pre-filtro (decide sempre il giudice LLM) e smistamento a regole. Prima d
 verificati la resa sui documenti in italiano e le condizioni su elaborazione e conservazione dei dati, e va
 passata la suite di valutazione.
 Le rotte si cambiano con `MODEL_ROUTES` o per organizzazione nella tabella `model_route`. Adattatori: Anthropic,
-compatibile OpenAI (OpenAI, Grok, DeepSeek, OpenRouter, Voyage, vLLM...) e finto. Ogni chiamata, riuscita o no,
+compatibile OpenAI (OpenAI, Grok, DeepSeek, OpenRouter, Voyage, vLLM...), Bedrock e finto (vedi fase 5). Ogni chiamata, riuscita o no,
 finisce in `model_call` con token e costo stimato.
 
 **Embedding**: le dimensioni non sono fissate nello schema. La colonna `chunk.embedding` è un `vector` senza
@@ -358,7 +361,86 @@ concept scaduti); pagina del concept con badge di affidabilità, fonti (le note 
 differenze ed editor; space con segui e log.md; campanella delle notifiche aggiornata via SSE. L'accesso è quello
 di sviluppo (`/accesso`) finché non arriva il login SSO.
 
-## Fuori dalle fasi 1-4, per ora
+## Scala (fase 5)
+
+### Misure su qualche migliaio di documenti
+
+```bash
+cd apps/worker
+# corpus sintetico: 3000 documenti in 4 space, modelli finti (misura database, ricerca, permessi, pipeline)
+MODELS_FAKE=1 pnpm scale --documents 3000 --owner-url $DATABASE_URL --out ../../evals/results/scala.json
+# documenti reali da una cartella (la prima sottocartella diventa lo space), modelli configurati
+pnpm scale --dir /percorso/documenti --documents 3000 --out ../../evals/results/scala-reale.json
+```
+
+Ogni esecuzione crea un'organizzazione di prova con utenti e ACL, carica e indicizza i documenti con la pipeline
+vera (`--workers` in parallelo), riassume le cartelle (dividendo quelle troppo grandi), poi misura ricerca con
+permessi (p50/p95 su `--queries` domande, `--concurrency` in parallelo), risposte complete e fact checking.
+Il rapporto (JSON e testo) riporta tempi di indicizzazione per documento, costo per documento e per compito,
+dimensioni degli index.md, cartelle oltre la soglia, code di revisione e avvisi (per esempio indice HNSW mancante
+per le dimensioni degli embedding: `--owner-url` lo crea). Le stesse metriche, sull'organizzazione vera, sono in
+`GET /v1/admin/metrics`. Il documento registra ora inizio e durata dell'indicizzazione (`indexing_ms`).
+
+### Divisione automatica delle cartelle grandi
+
+Quando una cartella supera `FOLDER_SPLIT_MAX_CHILDREN` elementi diretti (default 200), il riassunto della cartella
+accoda `folder.split`: i documenti vengono raggruppati per argomento (k-means sferico, con seme fisso, sulla media
+degli embedding dei loro chunk; gruppi di circa `FOLDER_SPLIT_TARGET_SIZE` documenti, quelli sotto
+`FOLDER_SPLIT_MIN_GROUP` uniti al più vicino), il compito `folder_split` dà un nome a ogni gruppo, e i documenti
+vengono spostati in sottocartelle con `origin = 'auto_split'`, che ereditano le ACL della cartella. I concept le cui
+fonti finiscono tutte nello stesso gruppo si spostano con loro (percorso riscritto, change_log "spostato"). Le
+divisioni successive riusano le sottocartelle automatiche esistenti assegnando i documenti nuovi alla più vicina.
+I documenti in indicizzazione vengono saltati e ripresi alla divisione successiva. Il caricamento di un documento
+con lo stesso nome lo ritrova anche se è stato spostato in una sottocartella automatica, così le nuove versioni non
+creano duplicati. La divisione si può forzare con `POST /v1/admin/folders/split`.
+
+### Taratura delle soglie
+
+```bash
+cd apps/worker
+pnpm eval --out ../../evals/results/attuale.json
+pnpm calibrate --run ../../evals/results/attuale.json --out ../../evals/results/taratura.json
+```
+
+Il set del giudice citazioni registra tutti i segnali (similarità, probabilità del pre-filtro, del giudice e del
+secondo parere) per ogni caso, raccolti una volta sola. La taratura rigioca le decisioni offline su una griglia di
+soglie `FACTCHECK_*` e sceglie quella con zero citazioni false accettate e il minor numero di revisioni umane e
+chiamate al giudice; il set `routing` (nuovo in `evals/suite.json`) fa lo stesso per
+`ROUTING_SYNTHESIS_THRESHOLD`. Il comando stampa le soglie consigliate come variabili d'ambiente pronte da copiare e salva il dettaglio in JSON;
+con meno casi di `--min-cases` (default 100) avvisa che le soglie non sono affidabili.
+
+### Modelli di terze parti, rilascio graduale e shadow
+
+Oltre ad `anthropic`, `openai-compatible`, `decisions` e `bedrock` (Bedrock Converse con output strutturato,
+embedding Titan; regione da `BEDROCK_REGION` o `AWS_REGION`, credenziali dalla catena standard AWS), si possono
+registrare fornitori con nome in `MODEL_PROVIDERS`, per esempio OpenRouter o Gemini via endpoint compatibile OpenAI:
+
+```bash
+MODEL_PROVIDERS='{"openrouter":{"type":"openai-compatible","baseURL":"https://openrouter.ai/api/v1","apiKeyEnv":"OPENROUTER_API_KEY"}}'
+```
+
+Una rotta (`MODEL_ROUTES`, tabella `model_route` o `PUT /v1/admin/model-routes/:task`) può avere:
+
+- `candidate: {provider, model, percent}`: rilascio graduale. Una quota stabile di utenti (bucket sha256 di compito
+  e utente) usa il candidato; se fallisce si torna al modello principale e poi alla riserva.
+- `shadow: {provider, model, rate}`: esecuzione shadow. Una frazione delle chiamate riuscite viene ripetuta in
+  sottofondo con il modello shadow, senza effetti per l'utente (al massimo `SHADOW_MAX_CONCURRENT_PER_ORG` per
+  organizzazione, le altre vengono scartate). Le coppie finiscono in `model_shadow_sample`; il job
+  `models.shadow_compare` (`SHADOW_COMPARE_CRON`) le confronta (accordo strutturale per JSON e decisioni, giudice
+  `eval_judge` a coppie con ordine A/B alternato per i testi) e cancella quelle oltre `SHADOW_RETENTION_DAYS`.
+
+Ogni chiamata in `model_call` registra la variante (`primary`, `fallback`, `candidate`, `shadow`).
+`GET /v1/admin/models` confronta costi, latenze p95, errori e valutazioni della chat per modello e variante, e
+`GET /v1/admin/models/shadow` mostra l'accordo dei campioni shadow. Prima di portare un candidato al 100% va
+comunque passata la suite di valutazione con le soglie di `evals/gates.json`.
+
+### API di amministrazione
+
+Solo per owner e admin dell'organizzazione: `GET /v1/admin/metrics`, `GET /v1/admin/models`,
+`GET /v1/admin/models/shadow`, `GET /v1/admin/model-routes`, `PUT /v1/admin/model-routes/:task` (valida fornitori
+registrati e compiti; ogni modifica va nell'audit) e `POST /v1/admin/folders/split`.
+
+## Fuori dalle fasi 1-5, per ora
 
 - Login SSO OIDC e sincronizzazione SCIM: l'API ha solo un'autenticazione di sviluppo via header
   (`AUTH_MODE=dev-headers`), da non usare in produzione.
@@ -367,7 +449,7 @@ di sviluppo (`/accesso`) finché non arriva il login SSO.
   nell'audit), cache delle risposte, reranker.
 - Interfaccia per accettare le proposte di differenza dell'indicizzazione (`concept_proposal`), caricamento dei
   documenti dall'interfaccia web, risposte in streaming.
-- Esecuzione shadow e rilascio graduale dei modelli candidati (oggi c'è la suite offline con le soglie).
-- Adattatori Gemini e Bedrock, Batch API per l'indicizzazione iniziale.
+- Adattatore Gemini nativo (oggi via endpoint compatibile OpenAI), Batch API per l'indicizzazione iniziale.
+- Interfaccia web per metriche, rotte e campioni shadow (oggi solo API), ritaratura automatica periodica.
 - Rigenerazione degli index.md quando cambiano le ACL (oggi restano corretti per visibilità, ma si aggiornano
   solo alla prossima indicizzazione nella cartella), spostamento ed eliminazione di documenti.

@@ -23,6 +23,7 @@ import {
 } from "@sb/db";
 import type { JobQueue } from "@sb/queue";
 import { contentHash, documentStorageKey, type BlobStorage } from "@sb/storage";
+import { registerAdminRoutes } from "./admin.ts";
 import { registerDailyRoutes } from "./daily.ts";
 import { handleMcpRequest } from "./mcp.ts";
 import type { NotificationHub } from "./realtime.ts";
@@ -55,7 +56,7 @@ export interface AppDeps {
   authenticate: Authenticate;
   /** Necessari per il caricamento dei documenti; senza, l'endpoint risponde 503. */
   storage?: BlobStorage;
-  queue?: Pick<JobQueue, "indexDocument"> & Partial<Pick<JobQueue, "verifyConcept">>;
+  queue?: Pick<JobQueue, "indexDocument"> & Partial<Pick<JobQueue, "verifyConcept" | "splitFolder">>;
   /** Dimensione massima di un file caricato, in byte. */
   maxUploadBytes?: number;
   /** Necessario per ricerca e risposte; senza, quegli endpoint rispondono 503. */
@@ -66,6 +67,8 @@ export interface AppDeps {
   hub?: NotificationHub;
   /** Intervallo di polling dello stream SSE senza hub, in millisecondi. */
   ssePollMs?: number;
+  /** Soglia di divisione delle cartelle (FOLDER_SPLIT_MAX_CHILDREN), per le misure operative. */
+  folderSplitThreshold?: number;
 }
 
 const askSchema = z.object({
@@ -332,6 +335,8 @@ export function createApp(deps: AppDeps) {
     hub: deps.hub,
     ssePollMs: deps.ssePollMs,
   });
+
+  registerAdminRoutes(v1, { db, gateway: deps.gateway, queue: deps.queue, folderSplitThreshold: deps.folderSplitThreshold });
 
   app.route("/v1", v1);
 

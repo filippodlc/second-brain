@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import type { z } from "zod";
 import { Semaphore } from "./limiter.ts";
 import {
   DISABLED_PROVIDER,
   ModelResponseError,
   type CallContext,
+  type CallVariant,
   type DecisionRequest,
   type DecisionResult,
   type DecisionTask,
@@ -15,6 +17,8 @@ import {
   type ModelTask,
   type ProviderAdapter,
   type RouteTable,
+  type ShadowRecorder,
+  type ShadowSample,
   type Usage,
   type UsageRecorder,
 } from "./types.ts";
@@ -33,6 +37,15 @@ export interface ModelGatewayOptions {
   /** Testi per richiesta di embedding. */
   embeddingBatchSize?: number;
   now?: () => number;
+  /** Coppie principale-candidato dell'esecuzione shadow (tabella model_shadow_sample). */
+  shadowRecorder?: ShadowRecorder;
+  /**
+   * Chiamate shadow contemporanee per organizzazione, in questo processo. Oltre il limite il campione si
+   * salta: lo shadow non deve mai rallentare il lavoro vero né accumulare code.
+   */
+  maxShadowConcurrentPerOrg?: number;
+  /** Numero casuale in [0, 1), sostituibile nei test. */
+  random?: () => number;
 }
 
 export function costUsd(target: ModelTarget, usage: Usage): number {
@@ -41,6 +54,19 @@ export function costUsd(target: ModelTarget, usage: Usage): number {
 }
 
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 2000);
+
+/** Posizione stabile 0-99 di una chiave: lo stesso utente resta sempre dalla stessa parte del rilascio. */
+export function rolloutBucket(key: string): number {
+  return createHash("sha256").update(key).digest().readUInt32BE(0) % 100;
+}
+
+type Attempt = { route: ModelRoute; variant: CallVariant };
+
+/** Cosa sa il gateway della richiesta, per i campioni shadow. */
+interface CallShape {
+  kind: ShadowSample["kind"];
+  request: Record<string, unknown>;
+}
 
 /**
  * Interfaccia unica verso i modelli. Risolve la rotta del compito (con eventuale personalizzazione
@@ -59,8 +85,15 @@ export class ModelGateway {
       throw new Error(`dimensioni degli embedding non valide: ${options.embeddingDimensions}`);
     }
     for (const [task, route] of Object.entries(options.routes)) {
-      if (route.provider !== DISABLED_PROVIDER) this.#adapterFor(route, task as ModelTask);
+      for (const t of [route, route.fallback, route.candidate, route.shadow]) {
+        if (t && t.provider !== DISABLED_PROVIDER) this.#adapterFor(t, task as ModelTask);
+      }
     }
+  }
+
+  /** Il fornitore è registrato in questo processo (per validare le rotte prima di salvarle). */
+  hasProvider(name: string): boolean {
+    return name === DISABLED_PROVIDER || this.#adapters.has(name);
   }
 
   get embeddingDimensions(): number {
@@ -73,9 +106,11 @@ export class ModelGateway {
   }
 
   /** Identificativo stabile del modello usato per un compito, per le chiavi di idempotenza. */
-  async modelKey(orgId: string, task: ModelTask): Promise<string> {
+  async modelKey(orgId: string, task: ModelTask, ctx?: CallContext): Promise<string> {
     const r = await this.route(orgId, task);
-    return `${r.provider}:${r.model}`;
+    // con un rilascio graduale la chiave è quella del modello che risponderà a questa chiamata
+    const first = ctx ? this.#attempts(r, task, ctx)[0]!.route : r;
+    return `${first.provider}:${first.model}`;
   }
 
   /** true se il compito ha un modello configurato (provider diverso da "none"). */
@@ -101,7 +136,7 @@ export class ModelGateway {
         if (!ok) throw new ModelResponseError(`risposta decisionale non valida per ${key}`);
       }
       return { value: res.answers, usage: res.usage };
-    });
+    }, { kind: "decision", request: { state: req.state, questions: req.questions } });
   }
 
   async generateText(ctx: CallContext, task: GenerationTask, req: GenerateRequest): Promise<string> {
@@ -109,7 +144,7 @@ export class ModelGateway {
       if (!adapter.generateText) throw new Error(`il fornitore ${adapter.name} non genera testo`);
       const res = await adapter.generateText(route, req);
       return { value: res.text, usage: res.usage };
-    });
+    }, { kind: "text", request: { system: req.system, prompt: req.prompt } });
   }
 
   async generateJson<S extends z.ZodType>(
@@ -123,7 +158,7 @@ export class ModelGateway {
       const res = await adapter.generateJson(route, req, schema, task);
       // validazione anche qui: un adattatore non deve poter restituire dati fuori schema
       return { value: schema.parse(res.value), usage: res.usage };
-    });
+    }, { kind: "json", request: { system: req.system, prompt: req.prompt } });
   }
 
   /** Embedding dei testi, a lotti. Ogni vettore deve avere le dimensioni configurate. */
@@ -166,29 +201,125 @@ export class ModelGateway {
     return s;
   }
 
+  /**
+   * Tentativi per un compito: il candidato del rilascio graduale (se l'utente cade nella sua quota), poi il
+   * principale, poi la riserva del principale.
+   */
+  #attempts(route: ModelRoute, task: ModelTask, ctx: CallContext): Attempt[] {
+    const attempts: Attempt[] = [];
+    const c = route.candidate;
+    if (c && c.percent > 0) {
+      const key = ctx.actor ?? ctx.subject;
+      const inRollout = c.percent >= 100 || (key ? rolloutBucket(`${task}:${key}`) : Math.floor(this.#random() * 100)) < c.percent;
+      if (inRollout) {
+        attempts.push({
+          route: { provider: c.provider, model: c.model, pricing: c.pricing, params: c.params ?? route.params },
+          variant: "candidate",
+        });
+      }
+    }
+    const base: ModelRoute = { ...route, candidate: undefined, shadow: undefined, fallback: undefined };
+    attempts.push({ route: base, variant: "primary" });
+    if (route.fallback) attempts.push({ route: { ...base, ...route.fallback }, variant: "fallback" });
+    return attempts;
+  }
+
+  get #random(): () => number {
+    return this.options.random ?? Math.random;
+  }
+
   async #withFallback<T>(
     ctx: CallContext,
     task: ModelTask,
     call: (route: ModelRoute, adapter: ProviderAdapter) => Promise<{ value: T; usage: Usage }>,
+    shape?: CallShape,
   ): Promise<T> {
     const route = await this.route(ctx.orgId, task);
-    const attempts: ModelRoute[] = [route];
-    if (route.fallback) attempts.push({ ...route, ...route.fallback, fallback: undefined });
-
     let lastError: unknown;
-    for (const attempt of attempts) {
+    for (const attempt of this.#attempts(route, task, ctx)) {
       const started = this.#now();
       try {
-        const adapter = this.#adapterFor(attempt, task);
-        const res = await this.#limiter(ctx.orgId).run(() => call(attempt, adapter));
-        await this.#record(ctx, task, attempt, res.usage, started, true);
+        const adapter = this.#adapterFor(attempt.route, task);
+        const res = await this.#limiter(ctx.orgId).run(() => call(attempt.route, adapter));
+        const durationMs = this.#now() - started;
+        const cost = costUsd(attempt.route, res.usage);
+        await this.#record(ctx, task, attempt.route, res.usage, started, true, undefined, attempt.variant);
+        ctx.onCall?.({ task, provider: attempt.route.provider, model: attempt.route.model, variant: attempt.variant });
+        if (shape && route.shadow && attempt.variant !== "candidate") {
+          this.#maybeShadow(ctx, task, route, call, shape, {
+            provider: attempt.route.provider,
+            model: attempt.route.model,
+            output: res.value,
+            durationMs,
+            costUsd: cost,
+          });
+        }
         return res.value;
       } catch (e) {
         lastError = e;
-        await this.#record(ctx, task, attempt, { inputTokens: 0, outputTokens: 0 }, started, false, errorMessage(e));
+        await this.#record(ctx, task, attempt.route, { inputTokens: 0, outputTokens: 0 }, started, false, errorMessage(e), attempt.variant);
       }
     }
     throw lastError;
+  }
+
+  readonly #shadowActive = new Map<string, number>();
+  readonly #shadowPending = new Set<Promise<void>>();
+
+  /** Attende le chiamate shadow in corso (test, chiusura ordinata del processo). */
+  async drainShadows(): Promise<void> {
+    while (this.#shadowPending.size) await Promise.allSettled([...this.#shadowPending]);
+  }
+
+  #maybeShadow<T>(
+    ctx: CallContext,
+    task: ModelTask,
+    route: ModelRoute,
+    call: (route: ModelRoute, adapter: ProviderAdapter) => Promise<{ value: T; usage: Usage }>,
+    shape: CallShape,
+    primary: ShadowSample["primary"],
+  ): void {
+    const s = route.shadow!;
+    if (!(s.rate > 0) || this.#random() >= s.rate) return;
+    const limit = this.options.maxShadowConcurrentPerOrg ?? 2;
+    const active = this.#shadowActive.get(ctx.orgId) ?? 0;
+    if (active >= limit) return;
+    this.#shadowActive.set(ctx.orgId, active + 1);
+    const target: ModelRoute = { provider: s.provider, model: s.model, pricing: s.pricing, params: s.params ?? route.params };
+    const run = async () => {
+      const started = this.#now();
+      let output: unknown = null;
+      let error: string | undefined;
+      let usage: Usage = { inputTokens: 0, outputTokens: 0 };
+      try {
+        const adapter = this.#adapterFor(target, task);
+        const res = await call(target, adapter);
+        output = res.value;
+        usage = res.usage;
+      } catch (e) {
+        error = errorMessage(e);
+      }
+      const durationMs = this.#now() - started;
+      await this.#record(ctx, task, target, usage, started, !error, error, "shadow");
+      if (this.options.shadowRecorder) {
+        await this.options.shadowRecorder({
+          orgId: ctx.orgId,
+          task,
+          subject: ctx.subject,
+          kind: shape.kind,
+          request: shape.request,
+          primary,
+          candidate: { provider: target.provider, model: target.model, output, error, durationMs, costUsd: costUsd(target, usage) },
+        });
+      }
+    };
+    const p = run()
+      .catch((e) => console.error("esecuzione shadow fallita", e))
+      .finally(() => {
+        this.#shadowActive.set(ctx.orgId, (this.#shadowActive.get(ctx.orgId) ?? 1) - 1);
+        this.#shadowPending.delete(p);
+      });
+    this.#shadowPending.add(p);
   }
 
   async #record(
@@ -199,6 +330,7 @@ export class ModelGateway {
     started: number,
     ok: boolean,
     error?: string,
+    variant: CallVariant = "primary",
   ) {
     if (!this.options.recorder) return;
     try {
@@ -214,6 +346,7 @@ export class ModelGateway {
         durationMs: this.#now() - started,
         ok,
         error,
+        variant,
       });
     } catch (e) {
       // il tracciamento non deve far fallire il lavoro

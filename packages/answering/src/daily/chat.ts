@@ -84,7 +84,7 @@ export async function chatTurn(
     return { conversation: c, history: (all?.messages ?? []).map((m) => ({ role: m.role, content: m.content })) };
   });
   if (!loaded) return null;
-  const ctx = { orgId: input.orgId, subject: `chat:${input.userId}` };
+  const ctx = { orgId: input.orgId, subject: `chat:${input.userId}`, actor: input.userId };
   const searchQuery = await condenseQuestion(deps.gateway, ctx, loaded.history, input.content);
   const out = await ask(deps, {
     orgId: input.orgId,

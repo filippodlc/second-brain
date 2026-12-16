@@ -86,5 +86,19 @@
     { "id": "c14", "label": "false", "claim": "Il buddy affianca il nuovo sviluppatore per sei mesi.", "passage": "Il primo giorno il nuovo sviluppatore riceve il portatile, gli account di posta e di GitLab e viene affiancato da un buddy del proprio team per le prime quattro settimane." },
     { "id": "c15", "label": "partial", "claim": "Il canone annuo di 120.000 euro comprende anche tutti gli sviluppi aggiuntivi.", "passage": "Il canone annuo è di 120.000 euro, fatturato in rate trimestrali anticipate. Gli sviluppi aggiuntivi si pagano a giornata, a 480 euro per giornata uomo." },
     { "id": "c16", "label": "true", "claim": "Il rimborso approvato viene pagato con lo stipendio del mese successivo.", "passage": "La nota spese è approvata dal responsabile diretto entro 10 giorni lavorativi. Il rimborso approvato viene pagato con lo stipendio del mese successivo." }
+  ],
+  "routing": [
+    { "id": "r1", "question": "Entro quanti giorni si presenta la nota spese?", "expected": "semplice" },
+    { "id": "r2", "question": "Qual è il limite di rimborso per il pernottamento all'estero?", "expected": "semplice" },
+    { "id": "r3", "question": "Quanti giorni di anticipo servono per chiedere le ferie?", "expected": "semplice" },
+    { "id": "r4", "question": "Chi approva la nota spese?", "expected": "semplice" },
+    { "id": "r5", "question": "Quanto dura il contratto quadro con Beta?", "expected": "semplice" },
+    { "id": "r6", "question": "Chi affianca il nuovo sviluppatore nelle prime settimane?", "expected": "semplice" },
+    { "id": "r7", "question": "Confronta le regole sui rimborsi in Italia e all'estero.", "expected": "sintesi" },
+    { "id": "r8", "question": "Riassumi le regole su ferie e permessi per un nuovo assunto.", "expected": "sintesi" },
+    { "id": "r9", "question": "Quali sono tutti i passaggi dell'onboarding degli sviluppatori e in che ordine vanno fatti?", "expected": "sintesi" },
+    { "id": "r10", "question": "Spiega perché una nota spese può essere respinta e come evitarlo.", "expected": "sintesi" },
+    { "id": "r11", "question": "Che differenza c'è tra ferie e permessi retribuiti?", "expected": "sintesi" },
+    { "id": "r12", "question": "Dammi una panoramica degli obblighi del contratto quadro con Beta.", "expected": "sintesi" }
   ]
 }
