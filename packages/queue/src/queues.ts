@@ -7,6 +7,8 @@ export const QUEUES = {
   summarizeFolder: "folder.summarize",
   verifyConcept: "concept.verify",
   staleScan: "concepts.stale_scan",
+  splitFolder: "folder.split",
+  shadowCompare: "models.shadow_compare",
 } as const;
 
 export const indexDocumentSchema = z.object({
@@ -35,6 +37,18 @@ export const staleScanSchema = z.object({
 });
 export type StaleScanJob = z.infer<typeof staleScanSchema>;
 
+export const splitFolderSchema = summarizeFolderSchema.extend({
+  /** Divisione chiesta da un amministratore: si fa anche sotto la soglia di figli diretti. */
+  force: z.boolean().optional(),
+});
+export type SplitFolderJob = z.infer<typeof splitFolderSchema>;
+
+export const shadowCompareSchema = z.object({
+  /** Se assente, il job accoda un confronto per ogni organizzazione. */
+  orgId: z.uuid().optional(),
+});
+export type ShadowCompareJob = z.infer<typeof shadowCompareSchema>;
+
 /** Accodamento dei job, separato da pg-boss per poterlo sostituire nei test. */
 export interface JobQueue {
   indexDocument(job: IndexDocumentJob): Promise<void>;
@@ -42,6 +56,8 @@ export interface JobQueue {
   summarizeFolder(job: SummarizeFolderJob): Promise<void>;
   /** Fact checking della versione corrente di un concept. */
   verifyConcept(job: VerifyConceptJob): Promise<void>;
+  /** Divisione per argomento di una cartella che ha superato la soglia di figli diretti. */
+  splitFolder?(job: SplitFolderJob): Promise<void>;
 }
 
 export const folderKey = (job: SummarizeFolderJob) => `${job.orgId}:${job.spaceId}:${job.folderId ?? "root"}`;

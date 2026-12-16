@@ -93,6 +93,10 @@ export const suiteSchema = z.object({
       }),
     )
     .default([]),
+  /** Smistamento: domande etichettate come "semplice" (modello economico) o "sintesi" (modello capace). */
+  routing: z
+    .array(z.object({ id: z.string(), question: z.string(), expected: z.enum(["semplice", "sintesi"]) }))
+    .default([]),
 });
 export type Suite = z.infer<typeof suiteSchema>;
 

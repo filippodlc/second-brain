@@ -4,6 +4,7 @@ import { DEFAULT_CONCEPT_TYPES, defaultExtractors } from "@sb/indexing";
 import type { ModelGateway } from "@sb/models";
 import { createStorageFromEnv } from "@sb/storage";
 import type { IndexingDeps } from "./indexing.ts";
+import { splitOptionsFromEnv } from "./split.ts";
 import type { JobQueue } from "@sb/queue";
 
 type Env = Record<string, string | undefined>;
@@ -24,6 +25,7 @@ export function createIndexingDeps(db: Db, queue: JobQueue, env: Env = process.e
       conceptTypes,
       concurrency: Number(env.INDEXING_CONCURRENCY ?? 4),
       chunk: env.INDEXING_CHUNK_MAX_CHARS ? { maxChars: Number(env.INDEXING_CHUNK_MAX_CHARS) } : undefined,
+      split: splitOptionsFromEnv(env),
     },
   };
 }

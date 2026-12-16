@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   beginIndexing,
   existingSummaryHashes,
+  folderChildCount,
   loadFolderSummaryInputs,
   loadReusableChunks,
   markIndexingFailed,
@@ -29,6 +30,7 @@ import {
   summarizeChunk,
   summarizeFolder,
   type ChunkOptions,
+  type FolderSplitOptions,
   type TextExtractor,
 } from "@sb/indexing";
 import { mapConcurrent, type ModelGateway } from "@sb/models";
@@ -59,6 +61,8 @@ export interface IndexingDeps {
     /** Chiamate parallele ai modelli all'interno di un job (map dei chunk, reduce a gruppi, cartelle). */
     concurrency: number;
     reduceMaxInputChars?: number;
+    /** Divisione automatica delle cartelle grandi (default: oltre 200 figli diretti). */
+    split?: FolderSplitOptions;
   };
 }
 
@@ -98,8 +102,8 @@ export async function handleIndexDocument(deps: IndexingDeps, data: unknown): Pr
     const reusable = await withOrg(db, job.orgId, (tx) => loadReusableChunks(tx, doc.id));
 
     const ctx = { orgId: job.orgId, subject: `document:${doc.id}` };
-    const summaryModel = await gateway.modelKey(job.orgId, "chunk_summary");
-    const embeddingModel = await gateway.modelKey(job.orgId, "embedding");
+    const summaryModel = await gateway.modelKey(job.orgId, "chunk_summary", ctx);
+    const embeddingModel = await gateway.modelKey(job.orgId, "embedding", ctx);
     const dims = gateway.embeddingDimensions;
 
     // embedding: solo i chunk nuovi o calcolati con un altro modello
@@ -217,6 +221,8 @@ export interface SummarizeFolderResult {
   written?: number;
   unchanged?: number;
   removed?: number;
+  /** La cartella supera la soglia di figli diretti: è stata accodata la divisione per argomento. */
+  splitRequested?: boolean;
 }
 
 /**
@@ -299,7 +305,17 @@ export async function handleSummarizeFolder(deps: IndexingDeps, data: unknown): 
   if (job.folderId && (saved.written > 0 || saved.removed > 0)) {
     await deps.queue.summarizeFolder({ orgId: job.orgId, spaceId: job.spaceId, folderId: inputs.parentFolderId });
   }
-  return { status: "done", written: saved.written, unchanged: unchanged.length, removed: saved.removed };
+  // cartella troppo grande: si divide per argomento, poi gli index.md si rigenerano
+  const max = deps.options.split?.maxChildren ?? 0;
+  let splitRequested = false;
+  if (max > 0 && deps.queue.splitFolder) {
+    const count = await withOrg(db, job.orgId, (tx) => folderChildCount(tx, job.spaceId, job.folderId));
+    if (count.documents + count.folders > max) {
+      await deps.queue.splitFolder({ orgId: job.orgId, spaceId: job.spaceId, folderId: job.folderId });
+      splitRequested = true;
+    }
+  }
+  return { status: "done", written: saved.written, unchanged: unchanged.length, removed: saved.removed, splitRequested };
 }
 
 function stripNotes(s: string): string {

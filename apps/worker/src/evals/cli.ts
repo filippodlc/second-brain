@@ -39,6 +39,7 @@ try {
     k: Number(values.k),
     label: values.label,
     thresholds: thresholdsFromEnv(),
+    synthesisThreshold: process.env.ROUTING_SYNTHESIS_THRESHOLD ? Number(process.env.ROUTING_SYNTHESIS_THRESHOLD) : undefined,
   });
   if (values.out) {
     await mkdir(dirname(values.out), { recursive: true });

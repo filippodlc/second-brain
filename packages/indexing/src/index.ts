@@ -5,3 +5,4 @@ export * from "./summarize.ts";
 export * from "./okf.ts";
 export * from "./audience.ts";
 export { fakeIndexingResponder } from "./fake.ts";
+export * from "./split.ts";

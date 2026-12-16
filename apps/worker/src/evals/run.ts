@@ -9,7 +9,11 @@ import {
   judgeCorrectness,
   judgeKeyPoints,
   normalizeText,
+  routeByRules,
+  routeQuestion,
   splitSentences,
+  DEFAULT_THRESHOLDS,
+  replayDecision,
   type FactcheckThresholds,
 } from "@sb/answering";
 import { schema, withOrg, type Db } from "@sb/db";
@@ -25,6 +29,8 @@ export interface EvalOptions {
   k?: number;
   concurrency?: number;
   thresholds?: FactcheckThresholds;
+  /** Soglia di sintesi dello smistamento con cui si misura il set "Smistamento" (default 0,5). */
+  synthesisThreshold?: number;
   label?: string;
 }
 
@@ -193,16 +199,20 @@ export async function runEvalSuite(db: Db, gateway: ModelGateway, loaded: Loaded
   };
   cases.summaries = summaries;
 
-  // --- giudice citazioni: la metrica più importante è quante citazioni false passano come confermate
+  // --- giudice citazioni: la metrica più importante è quante citazioni false passano come confermate.
+  // Giudice e secondo parere si chiamano sempre e l'esito si ricalcola con le soglie: i segnali salvati servono
+  // alla taratura (pnpm calibrate), che prova altre soglie senza richiamare i modelli.
   const citations = await mapConcurrent(suite.citations, conc, async (c) => {
-    const r = await checkCitation(gateway, evalCtx, { claim: c.claim, passage: c.passage, quote: c.quote }, options.thresholds);
+    const r = await checkCitation(gateway, evalCtx, { claim: c.claim, passage: c.passage, quote: c.quote }, options.thresholds, { collectAll: true });
+    const replay = replayDecision(r.signals, options.thresholds ?? DEFAULT_THRESHOLDS);
     return {
       id: c.id,
       label: c.label,
-      outcome: r.decision.outcome,
-      reason: r.decision.reason,
-      usedJudge: !!r.signals.judge,
-      usedSecondOpinion: !!r.signals.secondOpinion,
+      outcome: replay.decision.outcome,
+      reason: replay.decision.reason,
+      usedJudge: replay.usedJudge,
+      usedSecondOpinion: replay.usedSecondOpinion,
+      signals: r.signals,
     };
   });
   const negatives = citations.filter((c) => c.label !== "true");
@@ -217,6 +227,30 @@ export async function runEvalSuite(db: Db, gateway: ModelGateway, loaded: Loaded
     judgeCallRate: avg(citations.map((c) => (c.usedJudge ? 1 : 0))),
   };
   cases.citations = citations;
+
+  // --- smistamento: probabilità di sintesi del modello decisionale e decisione delle regole, per la taratura
+  if (suite.routing.length) {
+    const decisionOn = await gateway.enabled(sb.orgId, "query_routing");
+    const threshold = options.synthesisThreshold ?? 0.5;
+    const routing = await mapConcurrent(suite.routing, conc, async (c) => {
+      const rules = routeByRules(c.question).tier === "capable" ? "sintesi" : "semplice";
+      let probability: number | null = null;
+      if (decisionOn) {
+        const r = await routeQuestion(gateway, evalCtx, { question: c.question, passages: [] }, { synthesisThreshold: threshold });
+        probability = r.by === "decision_model" ? (r.synthesisProbability ?? null) : null;
+      }
+      const chosen = probability === null ? rules : probability >= threshold ? "sintesi" : "semplice";
+      return { id: c.id, expected: c.expected, probability, rules, chosen };
+    });
+    metrics.routing = {
+      cases: routing.length,
+      accuracy: avg(routing.map((r) => (r.chosen === r.expected ? 1 : 0))),
+      // una sintesi mandata al modello economico peggiora la risposta
+      synthesisToFast: routing.filter((r) => r.expected === "sintesi" && r.chosen === "semplice").length,
+      simpleToCapable: routing.filter((r) => r.expected === "semplice" && r.chosen === "sintesi").length,
+    };
+    cases.routing = routing;
+  }
 
   // --- formato e costi, da model_call e dai concept generati
   const { calls, okf } = await withOrg(db, sb.orgId, async (tx) => {

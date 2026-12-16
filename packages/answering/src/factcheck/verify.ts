@@ -16,6 +16,7 @@ import {
   decideClaim,
   DEFAULT_THRESHOLDS,
   needsSecondOpinion,
+  replayDecision,
   type ClaimSignals,
   type Decision,
   type FactcheckThresholds,
@@ -141,6 +142,10 @@ export async function verifyConcept(
  * Segnali dei modelli e decisione per una coppia affermazione-fonte già passata dai controlli deterministici:
  * pre-filtro (se attivo), giudice LLM se il pre-filtro non basta, secondo parere quando serve.
  * Modifica `signals` aggiungendo i segnali raccolti.
+ *
+ * Con `collectAll` chiama sempre giudice e secondo parere, anche quando le soglie non li richiedono, e decide
+ * con replayDecision: serve alla taratura, che poi riprova offline qualsiasi combinazione di soglie sugli
+ * stessi segnali senza richiamare i modelli.
  */
 export async function assessCitation(
   gateway: ModelGateway,
@@ -150,8 +155,10 @@ export async function assessCitation(
   claim: string,
   source: Source | undefined,
   signals: ClaimSignals,
+  options: { collectAll?: boolean } = {},
 ): Promise<{ decision: Decision; evidence: string | null }> {
   const s = signals;
+  const all = !!options.collectAll;
   let evidence: string | null = null;
   const passage = source?.passage;
   const ready = s.structural.ok && s.access.ok && !s.noteSource && passage;
@@ -163,17 +170,17 @@ export async function assessCitation(
       console.warn("fact checking: pre-filtro non disponibile", e instanceof Error ? e.message : e);
     }
   }
-  if (ready && !decideBeforeJudge(s, th)) {
+  if (ready && (all || !decideBeforeJudge(s, th))) {
     const judgeInput = { claim, passage: passage.text, before: passage.before, after: passage.after, documentName: source?.document?.name };
     const j = await judgeClaim(gateway, ctx, "citation_judge", judgeInput);
     s.judge = { verdict: j.verdict, confidence: j.confidence, evidenceFound: j.evidenceFound, model: j.model };
     evidence = j.evidence || null;
-    if (needsSecondOpinion(s, th)) {
+    if (all || needsSecondOpinion(s, th)) {
       const second = await judgeClaim(gateway, ctx, "citation_second_opinion", judgeInput);
       s.secondOpinion = { verdict: second.verdict, confidence: second.confidence, evidenceFound: second.evidenceFound, model: second.model };
     }
   }
-  return { decision: decideClaim(s, th), evidence };
+  return { decision: all ? replayDecision(s, th).decision : decideClaim(s, th), evidence };
 }
 
 /**
@@ -185,6 +192,7 @@ export async function checkCitation(
   ctx: CallContext,
   input: { claim: string; passage: string; before?: string; after?: string; quote?: string; documentName?: string },
   th: FactcheckThresholds = DEFAULT_THRESHOLDS,
+  options: { collectAll?: boolean } = {},
 ): Promise<{ decision: Decision; signals: ClaimSignals; evidence: string | null }> {
   const source: Source = {
     sourceKey: "s1",
@@ -203,6 +211,6 @@ export async function checkCitation(
     // senza embedding la similarità resta null
   }
   const prefilterOn = await gateway.enabled(ctx.orgId, "citation_prefilter");
-  const { decision, evidence } = await assessCitation(gateway, ctx, th, prefilterOn, input.claim, source, signals);
+  const { decision, evidence } = await assessCitation(gateway, ctx, th, prefilterOn, input.claim, source, signals, options);
   return { decision, signals, evidence };
 }

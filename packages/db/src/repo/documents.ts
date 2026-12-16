@@ -1,8 +1,19 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { currentOrgId, type Tx } from "../client.ts";
 import { document, effectiveRead } from "../schema.ts";
 import { audit } from "./audit.ts";
 import { refreshEffectiveRead } from "./permissions.ts";
+import { nameScopeFolders } from "./split.ts";
+
+/** Condizione "nella cartella indicata o in una delle sottocartelle create dalla sua divisione automatica". */
+async function inNameScope(tx: Tx, spaceId: string, folderId: string | null) {
+  const scope = await nameScopeFolders(tx, spaceId, folderId);
+  const ids = scope.filter((id): id is string => id !== null);
+  return and(
+    eq(document.spaceId, spaceId),
+    scope.includes(null) ? or(isNull(document.folderId), ids.length ? inArray(document.folderId, ids) : undefined) : inArray(document.folderId, ids),
+  );
+}
 
 export interface DocumentVersionInput {
   /** id del documento: quello esistente con lo stesso nome nella cartella, o uno nuovo generato dal chiamante. */
@@ -20,24 +31,23 @@ export interface DocumentVersionInput {
 
 export type UpsertOutcome = "created" | "updated" | "unchanged";
 
-/** Documento con lo stesso nome nella stessa cartella (o alla radice dello space), se esiste. */
+/**
+ * Documento con lo stesso nome nella stessa cartella (o alla radice dello space), se esiste. Vale anche per i
+ * documenti spostati dalla divisione automatica della cartella nelle sue sottocartelle.
+ */
 export async function findDocumentByName(tx: Tx, spaceId: string, folderId: string | null, name: string) {
   const [d] = await tx
     .select()
     .from(document)
-    .where(
-      and(
-        eq(document.spaceId, spaceId),
-        folderId ? eq(document.folderId, folderId) : isNull(document.folderId),
-        eq(document.name, name),
-      ),
-    );
+    .where(and(await inNameScope(tx, spaceId, folderId), eq(document.name, name)))
+    .orderBy(sql`${document.folderId} is not distinct from ${folderId} desc`)
+    .limit(1);
   return d ?? null;
 }
 
 /**
- * Inserimento o aggiornamento di un documento. Un file con lo stesso nome nella stessa cartella è una nuova
- * versione: se l'hash non cambia non succede nulla, altrimenti il documento torna in coda per l'indicizzazione.
+ * Inserimento o aggiornamento di un documento. Un file con lo stesso nome nella stessa cartella (o in una
+ * sottocartella creata dalla sua divisione automatica) è una nuova versione: se l'hash non cambia non succede nulla, altrimenti il documento torna in coda per l'indicizzazione.
  * Un documento nuovo aggiorna subito i permessi effettivi.
  */
 export async function upsertDocumentVersion(
@@ -49,13 +59,9 @@ export async function upsertDocumentVersion(
   const [existing] = await tx
     .select()
     .from(document)
-    .where(
-      and(
-        eq(document.spaceId, input.spaceId),
-        folderId ? eq(document.folderId, folderId) : isNull(document.folderId),
-        eq(document.name, input.name),
-      ),
-    )
+    .where(and(await inNameScope(tx, input.spaceId, folderId), eq(document.name, input.name)))
+    .orderBy(sql`${document.folderId} is not distinct from ${folderId} desc`)
+    .limit(1)
     .for("update");
 
   if (existing) {

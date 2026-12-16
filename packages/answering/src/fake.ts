@@ -52,6 +52,15 @@ function fakeJudge(prompt: string, strict: boolean) {
 }
 
 function fakeEvalJudge(prompt: string) {
+  if (prompt.includes("<risposta_A>")) {
+    // confronto shadow finto: risposte uguali sono pari, altrimenti vince quella che copre più parole della richiesta
+    const a = tag(prompt, "risposta_A");
+    const b = tag(prompt, "risposta_B");
+    if (a.trim() === b.trim()) return { better: "pari", equivalent: true, reason: "risposte identiche" };
+    const req = tag(prompt, "richiesta");
+    const better = tokenCoverage(req, a) >= tokenCoverage(req, b) ? "A" : "B";
+    return { better, equivalent: false, reason: "copre più fatti della richiesta" };
+  }
   if (prompt.includes("<riferimento>")) {
     const reference = tag(prompt, "riferimento");
     const answer = tag(prompt, "risposta");

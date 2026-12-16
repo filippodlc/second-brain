@@ -56,7 +56,7 @@ export async function beginIndexing(tx: Tx, documentId: string, pipelineVersion:
   }
   const [updated] = await tx
     .update(document)
-    .set({ status: "processing", error: null })
+    .set({ status: "processing", error: null, indexingStartedAt: new Date() })
     .where(eq(document.id, documentId))
     .returning();
   const [s] = await tx.select({ slug: space.slug }).from(space).where(eq(space.id, d.spaceId));
@@ -341,6 +341,8 @@ export async function saveIndexResult(
       indexedHash: input.contentHash,
       pipelineVersion: input.pipelineVersion,
       indexedAt: new Date(),
+      indexingMs: sql`case when ${document.indexingStartedAt} is null then null
+        else round(extract(epoch from (clock_timestamp() - ${document.indexingStartedAt})) * 1000)::int end`,
     })
     .where(eq(document.id, d.id));
 

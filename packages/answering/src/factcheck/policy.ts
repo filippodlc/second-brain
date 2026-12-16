@@ -147,3 +147,19 @@ export function decideClaim(s: ClaimSignals, th: FactcheckThresholds = DEFAULT_T
   if (j.confidence >= th.judgeConfirm && similarityOk) return { outcome: "machine_confirmed", reason: "paraphrase_supported" };
   return { outcome: "in_review", reason: similarityOk ? "low_confidence" : "low_similarity" };
 }
+
+/**
+ * Decisione con soglie diverse da quelle usate per raccogliere i segnali, come se la verifica fosse girata con
+ * `th`: toglie il giudice se il pre-filtro avrebbe deciso prima, e il secondo parere se non sarebbe stato
+ * chiesto. I segnali devono essere stati raccolti chiamando sempre giudice e secondo parere (collectAll).
+ */
+export function replayDecision(full: ClaimSignals, th: FactcheckThresholds): { decision: Decision; usedJudge: boolean; usedSecondOpinion: boolean } {
+  const s: ClaimSignals = { ...full };
+  if (decideBeforeJudge(s, th)) {
+    delete s.judge;
+    delete s.secondOpinion;
+  } else if (!needsSecondOpinion(s, th)) {
+    delete s.secondOpinion;
+  }
+  return { decision: decideClaim(s, th), usedJudge: !!s.judge, usedSecondOpinion: !!s.secondOpinion };
+}

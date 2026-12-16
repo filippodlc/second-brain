@@ -74,6 +74,8 @@ export const proposalStatus = pgEnum("proposal_status", ["pending", "accepted", 
 export const chatRole = pgEnum("chat_role", ["user", "assistant"]);
 export const correctionSource = pgEnum("correction_source", ["document", "note", "superseded"]);
 export const correctionStatus = pgEnum("correction_status", ["pending", "in_review", "published", "rejected", "superseded"]);
+/** Chi ha creato una cartella: una persona, o la divisione automatica di una cartella troppo grande. */
+export const folderOrigin = pgEnum("folder_origin", ["manual", "auto_split"]);
 
 // ---------------------------------------------------------------------------
 // Tenant, utenti, gruppi
@@ -167,6 +169,11 @@ export const folder = pgTable(
     spaceId: uuid("space_id").notNull(),
     parentId: uuid("parent_id"),
     name: text("name").notNull(),
+    /**
+     * auto_split: creata dalla divisione automatica della cartella padre. Un caricamento nella cartella padre
+     * con il nome di un documento spostato qui resta un aggiornamento di quel documento.
+     */
+    origin: folderOrigin("origin").notNull().default("manual"),
     createdAt: createdAt(),
   },
   (t) => [
@@ -207,6 +214,9 @@ export const document = pgTable(
     indexedHash: text("indexed_hash"),
     pipelineVersion: text("pipeline_version"),
     indexedAt: timestamp("indexed_at", { withTimezone: true }),
+    /** Inizio dell'ultima indicizzazione e sua durata in millisecondi, per le misure di scala. */
+    indexingStartedAt: timestamp("indexing_started_at", { withTimezone: true }),
+    indexingMs: integer("indexing_ms"),
     /** Riassunto del documento (reduce per documento), con note [^id] verso i chunk. */
     summary: text("summary"),
     createdBy: uuid("created_by"),
@@ -528,9 +538,50 @@ export const modelCall = pgTable(
     ok: boolean("ok").notNull(),
     error: text("error"),
     subject: text("subject"),
+    /** primary, fallback, candidate (rilascio graduale) o shadow. */
+    variant: text("variant").notNull().default("primary"),
     createdAt: createdAt(),
   },
-  (t) => [index("model_call_org_time_idx").on(t.orgId, t.createdAt)],
+  (t) => [
+    index("model_call_org_time_idx").on(t.orgId, t.createdAt),
+    check("model_call_variant", sql`${t.variant} in ('primary', 'fallback', 'candidate', 'shadow')`),
+  ],
+);
+
+/**
+ * Esecuzione shadow: la stessa richiesta elaborata dal modello principale (risposta mostrata) e dal candidato
+ * (mai mostrata), per confrontarli sul traffico reale. La richiesta contiene solo testo che l'utente poteva
+ * leggere e resta nell'organizzazione; si cancella dopo SHADOW_RETENTION_DAYS.
+ */
+export const modelShadowSample = pgTable(
+  "model_shadow_sample",
+  {
+    id: id(),
+    orgId: orgId().references(() => organization.id, { onDelete: "cascade" }),
+    task: text("task").notNull(),
+    subject: text("subject"),
+    /** text, json o decision. */
+    kind: text("kind").notNull(),
+    request: jsonb("request").$type<Record<string, unknown>>().notNull(),
+    primaryProvider: text("primary_provider").notNull(),
+    primaryModel: text("primary_model").notNull(),
+    primaryOutput: jsonb("primary_output"),
+    primaryMs: integer("primary_ms").notNull(),
+    primaryCostUsd: numeric("primary_cost_usd", { precision: 14, scale: 8, mode: "number" }).notNull(),
+    candidateProvider: text("candidate_provider").notNull(),
+    candidateModel: text("candidate_model").notNull(),
+    candidateOutput: jsonb("candidate_output"),
+    candidateError: text("candidate_error"),
+    candidateMs: integer("candidate_ms").notNull(),
+    candidateCostUsd: numeric("candidate_cost_usd", { precision: 14, scale: 8, mode: "number" }).notNull(),
+    /** Confronto: accordo calcolato (json e decisioni) o verdetto del giudice fisso (testo). */
+    comparison: jsonb("comparison").$type<Record<string, unknown>>(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("model_shadow_sample_task_idx").on(t.orgId, t.task, t.candidateModel, t.createdAt),
+    check("model_shadow_sample_kind", sql`${t.kind} in ('text', 'json', 'decision')`),
+  ],
 );
 
 // ---------------------------------------------------------------------------
@@ -887,6 +938,7 @@ export const TENANT_TABLES = [
   "summary_node_document",
   "model_route",
   "model_call",
+  "model_shadow_sample",
   "claim_check",
   "conversation",
   "chat_message",

@@ -64,6 +64,20 @@
       "when": 1797345394200,
       "tag": "0008_rls_daily_use",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797412705561,
+      "tag": "0009_scale",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797412707421,
+      "tag": "0010_rls_scale",
+      "breakpoints": true
     }
   ]
 }

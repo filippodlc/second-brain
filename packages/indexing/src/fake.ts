@@ -34,6 +34,21 @@ export const fakeIndexingResponder: FakeJsonResponder = (task, req) => {
         items: refs.map((m) => ({ ref: m[1]!, description: firstSentence(m[3]!) || m[2]! })),
       };
     }
+    case "folder_split": {
+      // nome = parola più frequente nei nomi dei documenti del gruppo
+      const groups = [...req.prompt.matchAll(/<gruppo id="([^"]+)"[^>]*>\n([\s\S]*?)\n<\/gruppo>/g)];
+      return {
+        groups: groups.map((g) => {
+          const counts = new Map<string, number>();
+          for (const line of g[2]!.split("\n")) {
+            const name = line.replace(/^- /, "").split(":")[0]!.replace(/\.[a-z0-9]+$/i, "");
+            for (const w of name.toLowerCase().match(/\p{L}{4,}/gu) ?? []) counts.set(w, (counts.get(w) ?? 0) + 1);
+          }
+          const top = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+          return { group: g[1]!, name: top ? top[0]!.toUpperCase() + top.slice(1) : `Gruppo ${g[1]}` };
+        }),
+      };
+    }
     default:
       throw new Error(`fakeIndexingResponder: compito non gestito ${task}`);
   }

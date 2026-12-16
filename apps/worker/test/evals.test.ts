@@ -22,7 +22,7 @@ describe("suite di valutazione", () => {
       embeddingDimensions: TEST_EMBEDDING_DIMENSIONS,
     });
     const run = await runEvalSuite(db, gateway, await loadSuite(SUITE), { label: "test" });
-    expect(Object.keys(run.metrics).sort()).toEqual(["answers", "citations", "costs", "format", "permissions", "retrieval", "summaries", "unanswerable"]);
+    expect(Object.keys(run.metrics).sort()).toEqual(["answers", "citations", "costs", "format", "permissions", "retrieval", "routing", "summaries", "unanswerable"]);
     expect(run.metrics.permissions).toMatchObject({ leaks: 0, allowedReachRate: 1 });
     expect(run.metrics.format).toMatchObject({ failedCalls: 0, okfInvalid: 0 });
     expect(run.metrics.retrieval!.recallAtK).toBeGreaterThan(0.5);

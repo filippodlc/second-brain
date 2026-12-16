@@ -21,6 +21,8 @@ export const MODEL_TASKS = [
   "chat_condense",
   /** Correzioni dalla chat: nuova versione proposta di un concept a partire dalla segnalazione dell'utente. */
   "correction_proposal",
+  /** Divisione automatica di una cartella grande: nome di ogni gruppo di documenti simili. */
+  "folder_split",
   /** Fact checking: giudice LLM di una coppia affermazione-passaggio. */
   "citation_judge",
   /** Fact checking: secondo parere indipendente (altro modello e altro prompt). */
@@ -56,14 +58,32 @@ export interface ModelTarget {
   pricing?: { inputPerMTok: number; outputPerMTok: number };
 }
 
+export interface ModelParams {
+  maxTokens?: number;
+  effort?: Effort;
+}
+
 export interface ModelRoute extends ModelTarget {
-  params?: {
-    maxTokens?: number;
-    effort?: Effort;
-  };
+  params?: ModelParams;
   /** Modello di riserva se il principale fallisce o rifiuta la richiesta. */
   fallback?: ModelTarget;
+  /**
+   * Rilascio graduale di un modello candidato: risponde al posto del principale per `percent` utenti su 100
+   * (assegnazione stabile per utente, o per soggetto della chiamata se l'utente manca). Se il candidato
+   * fallisce, risponde il principale. Tornare indietro è un cambio di configurazione.
+   */
+  candidate?: ModelTarget & { params?: ModelParams; percent: number };
+  /**
+   * Esecuzione shadow: per una quota `rate` (0-1) delle chiamate riuscite il candidato elabora la stessa
+   * richiesta in background. La sua risposta non arriva mai all'utente: si salva accanto a quella del
+   * principale per il confronto.
+   */
+  shadow?: ModelTarget & { params?: ModelParams; rate: number };
 }
+
+/** Ruolo del modello in una chiamata: principale, riserva, candidato del rilascio graduale, shadow. */
+export const CALL_VARIANTS = ["primary", "fallback", "candidate", "shadow"] as const;
+export type CallVariant = (typeof CALL_VARIANTS)[number];
 
 export type RouteTable = Record<ModelTask, ModelRoute>;
 
@@ -158,11 +178,40 @@ export interface ModelCallRecord {
   error?: string;
   /** Riferimento libero al lavoro che ha generato la chiamata (es. document:<id>). */
   subject?: string;
+  variant?: CallVariant;
 }
 
 export type UsageRecorder = (record: ModelCallRecord) => Promise<void>;
 
+/** Esito di una chiamata riuscita, per chi deve sapere quale modello ha risposto davvero. */
+export interface CallInfo {
+  task: ModelTask;
+  provider: string;
+  model: string;
+  variant: CallVariant;
+}
+
 export interface CallContext {
   orgId: string;
   subject?: string;
+  /** Utente per cui si lavora: rende stabile l'assegnazione al candidato del rilascio graduale. */
+  actor?: string;
+  /** Chiamata quando un modello risponde (dopo eventuali riserve). */
+  onCall?: (info: CallInfo) => void;
 }
+
+/**
+ * Coppia principale-candidato dell'esecuzione shadow. La richiesta è quella data al principale, quindi
+ * contiene solo testo che l'utente può leggere; si conserva nell'organizzazione, con la stessa sicurezza.
+ */
+export interface ShadowSample {
+  orgId: string;
+  task: ModelTask;
+  subject?: string;
+  kind: "text" | "json" | "decision";
+  request: Record<string, unknown>;
+  primary: { provider: string; model: string; output: unknown; durationMs: number; costUsd: number };
+  candidate: { provider: string; model: string; output: unknown; error?: string; durationMs: number; costUsd: number };
+}
+
+export type ShadowRecorder = (sample: ShadowSample) => Promise<void>;

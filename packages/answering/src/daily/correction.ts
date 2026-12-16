@@ -213,7 +213,7 @@ export async function proposeCorrection(deps: { db: Db; gateway: ModelGateway },
   const newKeys = new Set(newSources.map((s) => s.input.sourceKey));
 
   const out = await deps.gateway.generateJson(
-    { orgId: input.orgId, subject: `correction:${concept.id}` },
+    { orgId: input.orgId, subject: `correction:${concept.id}`, actor: input.userId },
     "correction_proposal",
     {
       system: CORRECTION_SYSTEM,

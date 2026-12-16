@@ -5,6 +5,8 @@ import { createFactcheckDeps, createGateway, createIndexingDeps } from "./deps.t
 import { handleVerifyConcept } from "./factcheck.ts";
 import { handleIndexDocument, handleSummarizeFolder } from "./indexing.ts";
 import { handleRefreshPermissions, QUEUES } from "./jobs.ts";
+import { handleShadowCompare } from "./shadow.ts";
+import { handleSplitFolder } from "./split.ts";
 import { handleStaleScan } from "./stale.ts";
 
 const appUrl = process.env.APP_DATABASE_URL;
@@ -42,6 +44,11 @@ await boss.work(QUEUES.summarizeFolder, { localConcurrency }, async ([job]) => {
   console.log(`folder.summarize ${job!.id}:`, JSON.stringify(res));
   return res;
 });
+await boss.work(QUEUES.splitFolder, async ([job]) => {
+  const res = await handleSplitFolder(deps, job!.data);
+  console.log(`folder.split ${job!.id}:`, JSON.stringify(res));
+  return res;
+});
 await boss.work(QUEUES.verifyConcept, { localConcurrency }, async ([job]) => {
   const res = await handleVerifyConcept(factcheckDeps, job!.data);
   console.log(`concept.verify ${job!.id}:`, JSON.stringify(res));
@@ -60,10 +67,25 @@ const staleDeps = {
 await boss.work(QUEUES.staleScan, async (jobs) => {
   for (const job of jobs) console.log(`concepts.stale_scan ${job.id}:`, JSON.stringify(await handleStaleScan(staleDeps, job.data)));
 });
+// confronto dei campioni dell'esecuzione shadow (modelli candidati) e pulizia di quelli scaduti
+await boss.createQueue(QUEUES.shadowCompare, { policy: "stately" });
+await boss.schedule(QUEUES.shadowCompare, process.env.SHADOW_COMPARE_CRON ?? "15 * * * *", {}, { tz: process.env.STALE_SCAN_TZ ?? "Europe/Rome", singletonKey: "all" });
+const shadowDeps = {
+  db,
+  gateway,
+  retentionDays: Number(process.env.SHADOW_RETENTION_DAYS ?? 30),
+  enqueue: async (orgId: string) => {
+    await boss.send(QUEUES.shadowCompare, { orgId }, { singletonKey: orgId });
+  },
+};
+await boss.work(QUEUES.shadowCompare, async (jobs) => {
+  for (const job of jobs) console.log(`models.shadow_compare ${job.id}:`, JSON.stringify(await handleShadowCompare(shadowDeps, job.data)));
+});
 console.log("worker avviato");
 
 const shutdown = async () => {
   await boss.stop({ graceful: true });
+  await gateway.drainShadows();
   await pool.end();
   process.exit(0);
 };
