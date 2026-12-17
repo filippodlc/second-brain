@@ -10,7 +10,8 @@
     "test": "vitest run",
     "eval": "tsx src/evals/cli.ts",
     "calibrate": "tsx src/evals/calibrate.ts",
-    "scale": "tsx src/scale/cli.ts"
+    "scale": "tsx src/scale/cli.ts",
+    "seed:dev": "tsx src/dev-seed.ts"
   },
   "dependencies": {
     "@sb/answering": "workspace:*",

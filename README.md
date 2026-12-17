@@ -35,17 +35,51 @@ fornitori di terze parti con nome (compresi Bedrock e OpenRouter) e un'API di am
 
 ## Avvio in locale
 
+### Tutto in Docker
+
+```bash
+docker compose up -d --build
+```
+
+Avvia PostgreSQL con pgvector, applica le migrazioni, crea dati di prova con identificativi fissi
+(`apps/worker/src/dev-seed.ts`), poi API (http://localhost:3001), worker e interfaccia (http://localhost:3000).
+I modelli sono finti (`MODELS_FAKE=1`): nessuna chiave, nessun costo. Nella pagina `/accesso` usare:
+
+| Campo | Valore |
+| --- | --- |
+| Organizzazione | `00000000-0000-4000-8000-000000000001` |
+| Utente (owner) | `00000000-0000-4000-8000-000000000011` |
+| Utente (membro) | `00000000-0000-4000-8000-000000000012` |
+
+L'interfaccia non ha ancora il caricamento dei documenti: si carica dall'API, nello space "Generale".
+
+```bash
+curl -H "x-sb-org: 00000000-0000-4000-8000-000000000001" -H "x-sb-user: 00000000-0000-4000-8000-000000000011" \
+  -F file=@documento.pdf -F spaceId=00000000-0000-4000-8000-000000000021 http://localhost:3001/v1/documents
+```
+
+Embedding veri e gratuiti con Ollama (bge-m3), gli altri compiti restano finti:
+`docker compose -f docker-compose.yml -f docker-compose.ollama.yml up -d --build`.
+Ripartire da zero: `docker compose down -v`.
+
+### Con pnpm
+
 Requisiti: Node 22.12+, pnpm 10, Docker (oppure PostgreSQL 16 con pgvector).
 
 ```bash
 pnpm install
-docker compose up -d
+docker compose up -d postgres
 cp .env.example .env
 export DATABASE_URL=postgres://postgres:postgres@localhost:5432/second_brain
 pnpm db:migrate
-# ruolo di login per API e worker, soggetto alla row-level security
-psql "$DATABASE_URL" -c "CREATE ROLE sb_app_login LOGIN PASSWORD 'cambiami' IN ROLE sb_app"
+pnpm --filter @sb/worker seed:dev   # facoltativo: dati di prova
 ```
+
+Il container del database crea già il ruolo di login `sb_app_login` (password `sb_app`, vedi
+`docker/postgres-init.sql`), soggetto alla row-level security: in `.env` usare
+`APP_DATABASE_URL=postgres://sb_app_login:sb_app@localhost:5432/second_brain`. Con un PostgreSQL
+installato a mano, crearlo dopo le migrazioni:
+`psql "$DATABASE_URL" -c "CREATE ROLE sb_app_login LOGIN PASSWORD 'cambiami' IN ROLE sb_app"`.
 
 Poi `pnpm dev:api`, `pnpm dev:worker`, `pnpm dev:web` (interfaccia su http://localhost:3000, che parla con l'API
 indicata da `API_URL`, default http://localhost:3001). Con `AUTH_MODE=dev-headers` sull'API, la pagina `/accesso`
