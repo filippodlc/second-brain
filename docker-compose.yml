@@ -1,3 +1,19 @@
+# Stack completo in locale: database, migrazioni e dati di prova, API, worker e interfaccia web.
+#   docker compose up -d --build        → interfaccia su http://localhost:3000, API su http://localhost:3001
+# Di default i modelli sono finti (MODELS_FAKE=1): nessuna chiave, nessun costo.
+# Embedding veri con Ollama (bge-m3): docker compose -f docker-compose.yml -f docker-compose.ollama.yml up -d --build
+# Solo il database, per lavorare con pnpm dev:*: docker compose up -d postgres
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://postgres:postgres@postgres:5432/second_brain
+  APP_DATABASE_URL: postgres://sb_app_login:sb_app@postgres:5432/second_brain
+  AUTH_MODE: dev-headers
+  STORAGE_DIR: /data/storage
+  MODELS_FAKE: ${MODELS_FAKE:-1}
+  INDEX_DEBOUNCE_SECONDS: ${INDEX_DEBOUNCE_SECONDS:-5}
+  INDEXING_CONCURRENCY: ${INDEXING_CONCURRENCY:-4}
+  WORKER_DOCUMENT_CONCURRENCY: ${WORKER_DOCUMENT_CONCURRENCY:-2}
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -8,5 +24,57 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d second_brain"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # migrazioni e dati di prova (organizzazione, utenti e space con id fissi), poi esce
+  setup:
+    build: .
+    image: second-brain-app
+    environment: *app-env
+    command: sh -c "pnpm db:migrate && pnpm --filter @sb/worker seed:dev"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    image: second-brain-app
+    environment:
+      <<: *app-env
+      API_PORT: "3001"
+    command: pnpm --filter @sb/api start
+    ports:
+      - "3001:3001"
+    volumes:
+      - storage:/data/storage
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+
+  worker:
+    image: second-brain-app
+    environment: *app-env
+    command: pnpm --filter @sb/worker start
+    volumes:
+      - storage:/data/storage
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+
+  web:
+    image: second-brain-app
+    environment:
+      API_URL: http://api:3001
+    command: pnpm --filter @sb/web start
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+
 volumes:
   pgdata:
+  storage:

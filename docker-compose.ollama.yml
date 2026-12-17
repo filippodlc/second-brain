@@ -1,0 +1,44 @@
+# Embedding veri e gratuiti con Ollama (bge-m3, 1024 dimensioni); gli altri compiti restano finti.
+#   docker compose -f docker-compose.yml -f docker-compose.ollama.yml up -d --build
+# Al primo avvio ollama-pull scarica il modello (circa 1,2 GB). Cambiare modello di embedding
+# su un database già indicizzato richiede una reindicizzazione.
+
+x-ollama-env: &ollama-env
+  MODEL_ROUTES: '{"embedding":{"provider":"embeddings","model":"bge-m3"}}'
+  EMBEDDING_MODEL: bge-m3
+  EMBEDDING_DIMENSIONS: "1024"
+  EMBEDDING_BASE_URL: http://ollama:11434/v1
+  EMBEDDING_API_KEY: ollama
+  EMBEDDING_SEND_DIMENSIONS: "0"
+
+services:
+  ollama:
+    image: ollama/ollama
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      - "11434:11434"
+
+  ollama-pull:
+    image: ollama/ollama
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["sh", "-c", "sleep 3 && ollama pull bge-m3"]
+    depends_on:
+      - ollama
+
+  setup:
+    environment: *ollama-env
+  api:
+    environment: *ollama-env
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+  worker:
+    environment: *ollama-env
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+
+volumes:
+  ollama:
